@@ -1,59 +1,91 @@
 # Troubleshooting
 
-## Connection Issues
+## Connection issues
 
-| Symptom | Likely Cause | Check This | Fix |
-|---|---|---|---|
-| "OpenVPN not found" | OpenVPN not installed | Check `C:\Program Files\OpenVPN\bin\openvpn.exe` | Install from [openvpn.net](https://openvpn.net) |
-| "auth.txt must have username/password" | Missing or wrong credentials | Check `auth.txt` has 2 lines | Get service creds from [nordaccount.com](https://nordaccount.com) |
-| "No config for X" | Config file missing | Check `configs/` folder | Copy `.ovpn` files |
-| "Already running" | Another nord.ps1 instance | Check lock file: `~/.nordvpn/.nord.lock` | Wait or kill stale process |
-| VPN connects but no internet | DNS leak or routing issue | Run `nord health` | Check `block-outside-dns`, IPv6 disabled |
-| VPN won't connect via UDP | College blocks UDP | Check `connect.log` for timeout | Use TCP: `nord us -tcp` |
-| Connection hangs at 45s | Server unreachable or auth failure | Check `<country>.log` in `~/.nordvpn` | Try different server |
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| `OpenVPN not found` | OpenVPN missing or outside searched locations | install the community OpenVPN package and reboot |
+| `Missing ...auth.txt` | credentials were never created | create `%USERPROFILE%\.nordvpn\auth.txt` with manual-setup service credentials on exactly two lines |
+| `auth.txt must have username on line 1 and password on line 2` | malformed credential file | rewrite the file with service username on line 1 and password on line 2 |
+| `Authentication failed` | wrong/expired service credentials | regenerate manual-setup credentials at <https://my.nordaccount.com> and update `auth.txt` |
+| `No config for '<server>'` | `.ovpn` files missing | rerun the installer or copy configs into `%USERPROFILE%\.nordvpn\configs` |
+| `Already running (PID ...)` | another `nord.ps1` invocation holds the application lock | wait for it to finish; stale non-PowerShell lock files are cleaned automatically |
+| connection times out | blocked server/protocol or unavailable network | try `nord reconnect`, another country, or TCP |
+| VPN connects but websites fail | route/DNS/adapter issue | run `nord health` and inspect the failing check |
 
-## Auto-Connect Issues
+## Auto-connect issues
 
-| Symptom | Likely Cause | Check This | Fix |
-|---|---|---|---|
-| VPN doesn't auto-connect on Ethernet plug | Task not registered | `schtasks /query /tn NordVPN*` | Run `nord monitor enable` |
-| VPN doesn't auto-connect after reboot | BootTrigger failed | Check task triggers | Re-register tasks |
-| VPN connects but wrong SSID | WiFi script needs config | Check `on-wifi-connect.cmd` line 4 | Change `TARGET_SSID` to your college WiFi |
-| VPN keeps disconnecting | Disconnect task too aggressive | Check `connect.log` | Update SSID filter in `on-wifi-disconnect.cmd` |
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| no automatic connection after plugging Ethernet | task missing/disabled, Wired/NetworkProfile event missed, or Ethernet is not physically `Up` | run `nord monitor`; wait up to five minutes for watchdog; inspect `connect.log` |
+| no automatic connection on target WiFi | exact SSID mismatch or event missed | compare `netsh wlan show interfaces` with `target-ssid.txt`; wait for watchdog |
+| VPN connects on the wrong WiFi | should not happen through current target-state logic | run `python3 scripts/validate_static.py` before committing; verify `target-ssid.txt` has no extra text |
+| VPN stays connected after leaving target network | target WiFi or Ethernet fallback is still active, the tunnel was started manually, or the disconnect event was missed | verify both fallback states; wait for the source-aware watchdog only when the connection was automation-started |
+| unrelated OpenVPN tunnel is still running | intentional ownership boundary | this automation disconnects only processes launched through its own `.nordvpn` config/auth/writepid boundary |
+| managed VPN is not detected although `openvpn.exe` exists | process is unrelated or ownership state is stale | run `nord health`; if it is your automation's tunnel but ownership proof is missing, reconnect once with `nord us -tcp` |
 
-## Health Check Failures
+## Upgrade migration note
+
+Connections started before source-aware ownership existed have `unknown` source. They are preserved conservatively off-target because the evaluator cannot prove whether they were manual or automation-started. After upgrading, run `nord disconnect` once when safe, then reconnect normally; the new connection records `manual` or `automation` explicitly.
+
+## Scheduled task issues
+
+Inspect tasks:
+
+```powershell
+schtasks /query /tn "NordVPN-Ethernet-Connect" /fo list /v
+schtasks /query /tn "NordVPN-WiFi-Connect" /fo list /v
+schtasks /query /tn "NordVPN-Watchdog" /fo list /v
+```
+
+Repair missing/disabled tasks:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Fix-Permissions.ps1 -Fix
+```
+
+Registration is truthful: `Register-Tasks.ps1` prints per-task failure details and exits nonzero if any task cannot be created. Do not treat a green final summary as proof unless the exit code is zero.
+
+The Wired-AutoConfig and WLAN-AutoConfig lanes depend on their Windows services/logs being available. NetworkProfile `10000`/`10001` is the broad fallback lane, and the five-minute watchdog is the final recovery lane. Media-specific events are wake-up signals only; `target-network.ps1` still verifies live state before acting. The watchdog reconnects missing target-network VPN, disconnects automation-started VPN after target loss, and deliberately preserves manually started or unknown-source connections.
+
+## Health-check failures
 
 | Failure | Meaning | Fix |
 |---|---|---|
-| OpenVPN process not running | VPN is down | `nord us -tcp` |
-| Internet not reachable | No internet at all | Check physical connection |
-| DNS not using NordVPN | DNS leak | Check `block-outside-dns` in `.ovpn` |
-| IPv6 enabled | IPv6 leak risk | Disable IPv6 on adapters |
-| VPN routes not found | TAP adapter issue | Reinstall TAP adapter or restart OpenVPN |
-| Lock file stale | Previous crash | Lock auto-cleaned on next connect |
-| Site returns 403 | Site blocks VPN IP | Try reconnect for new IP |
+| Managed OpenVPN process is not running | informational when intentionally disconnected; no automation-owned tunnel is active | connect with `nord us -tcp` only when you intentionally want a manual tunnel, or wait for the watchdog on a target network |
+| Internet is not reachable | physical/network connectivity issue | test without VPN, then reconnect |
+| DNS not using a NordVPN resolver | possible DNS leak or adapter mismatch | inspect `.ovpn` `block-outside-dns` and TAP adapter DNS |
+| IPv6 enabled | possible IPv6 leak | disable `ms_tcpip6` bindings as Administrator |
+| VPN routes not found | tunnel did not finish route setup | reconnect; inspect the OpenVPN country log |
+| Lock file is stale | previous PowerShell owner crashed | normally self-corrects on next connect; delete only after confirming the PID is gone |
+| blocked-site check returns 403 | site blocks the VPN IP | reconnect for another IP or choose another server |
 
-## Task Registration
+## Logs
 
-If tasks are missing or corrupt:
+| Log | Purpose |
+|---|---|
+| `%USERPROFILE%\.nordvpn\scripts\connect.log` | Ethernet connect evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\wifi-connect.log` | WiFi connect evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\disconnect.log` | Ethernet disconnect evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\wifi-disconnect.log` | WiFi disconnect evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\watchdog.log` | watchdog decisions |
+| `%USERPROFILE%\.nordvpn\<server>-tcp.log` | OpenVPN connection output |
+
+Useful commands:
 
 ```powershell
-nord monitor disable
-nord monitor enable
+Get-Content "$env:USERPROFILE\.nordvpn\scripts\watchdog.log" -Tail 20
+Get-Content "$env:USERPROFILE\.nordvpn\us-tcp.log" -Tail 30
 ```
 
-## Log Locations
+## Recovery order
 
-- `~/.nordvpn/scripts/connect.log` - Ethernet connect events
-- `~/.nordvpn/scripts/wifi-connect.log` - WiFi connect events
-- `~/.nordvpn/scripts/disconnect.log` - Disconnect events
-- `~/.nordvpn/scripts/watchdog.log` - Watchdog runs
-- `~/.nordvpn/*.log` - OpenVPN connection logs
+1. `nord status`
+2. `nord health`
+3. `nord monitor`
+4. inspect trigger logs and OpenVPN log
+5. `nord disconnect` then `nord us -tcp`
+6. `Fix-Permissions.ps1 -Fix`
+7. reboot if adapter/TAP state is corrupt
 
-## Recovery
-
-1. `nord health` - full diagnostics
-2. `nord monitor disable; nord monitor enable` - reset all tasks
-3. Check each log file in order
-4. Restart OpenVPN service if needed
-5. Reboot as last resort
+Do not kill every `openvpn.exe` process as a recovery step. That is exactly the unsafe behavior this version removed.

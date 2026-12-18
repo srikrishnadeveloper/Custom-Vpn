@@ -2,9 +2,7 @@
 setlocal
 set LOG=%USERPROFILE%\.nordvpn\scripts\connect.log
 if not exist "%USERPROFILE%\.nordvpn\scripts\" mkdir "%USERPROFILE%\.nordvpn\scripts\" >nul 2>&1
+if exist "%LOG%" for %%I in ("%LOG%") do if %%~zI GTR 1048576 move /y "%LOG%" "%LOG%.1" >nul 2>&1
 echo [%DATE% %TIME%] Triggered >> "%LOG%" 2>&1
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$e=(Get-NetAdapter -Name 'Ethernet*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up') -ne $null;" ^
-  "$v=(Get-Process -Name 'openvpn' -ErrorAction SilentlyContinue) -ne $null;" ^
-  "if ($e -and -not $v) { & '%USERPROFILE%\.nordvpn\nord.ps1' us -tcp }" >> "%LOG%" 2>&1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.nordvpn\scripts\target-network.ps1" -Mode connect-ethernet >> "%LOG%" 2>&1

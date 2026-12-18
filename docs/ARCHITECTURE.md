@@ -2,51 +2,57 @@
 
 ## Event Flow Diagram
 
+Network events wake the automation; they do not prove network state by themselves. Wired-AutoConfig and WLAN-AutoConfig provide media-specific fast lanes, NetworkProfile `10000`/`10001` provides broad connect/disconnect fallback coverage, and `target-network.ps1` evaluates the live adapter/SSID/managed-process state before every action. NetworkProfile `Type` is deliberately not used as an interface-type filter because it is a profile classification field, not a reliable physical-media field.
+
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         EVENT FLOW                                         │
-│                                                                             │
-│  Ethernet Plugged    ──►  Windows Event ID 10000 (Type=0)                   │
-│  WiFi Connected      ──►  Windows Event ID 10000 (Type=1)                   │
-│  Network Disconnect  ──►  Windows Event ID 10001 (Type=0/1)                 │
-│                                                                             │
-│       │                                                                     │
-│       ▼                                                                     │
-│  Task Scheduler  ──►  NordVPN-Ethernet-Connect (Type=0)                     │
-│                    ──►  NordVPN-WiFi-Connect    (Type=1)                     │
-│                    ──►  NordVPN-Ethernet-Disconnect (Type=0)                 │
-│                    ──►  NordVPN-WiFi-Disconnect  (Type=1)                    │
-│                    ──►  NordVPN-Watchdog        (Every 5 min)                │
-│       │                                                                     │
-│       ▼                                                                     │
-│  on-network-connect.cmd  ──►  nord.ps1 us -tcp                              │
-│  on-wifi-connect.cmd     ──►  nord.ps1 us -tcp  (SSID=SSN)                  │
-│  on-network-disconnect.cmd  ──►  nord.ps1 disconnect                        │
-│  on-wifi-disconnect.cmd  ──►  nord.ps1 disconnect  (SSID=SSN)               │
-│  watchdog.cmd            ──►  nord.ps1 us -tcp  (if down)                   │
-│       │                                                                     │
-│       ▼                                                                     │
-│  nord.ps1  ──►  Acquire-Lock                                                │
-│              ──►  Kill existing OpenVPN                                      │
-│              ──►  Start OpenVPN (hidden, TCP port 1231-1234)                 │
-│              ──►  Wait for "Initialization Sequence Completed"               │
-│              ──►  Routes: 0.0.0.0/1 + 128.0.0.0/1 via TAP                    │
-│              ──►  DNS: 103.86.96.100, 103.86.99.101                          │
-│              ──►  Release-Lock                                               │
-└─────────────────────────────────────────────────────────────────────────────┘
+Ethernet fast lane:  Wired-AutoConfig 15501 / 15500
+WiFi fast lane:      WLAN-AutoConfig 8001 / 8003
+Fallback lane:       NetworkProfile 10000 / 10001
+Recovery lane:       boot + logon + SessionUnlock + 5-minute watchdog
+             │
+             ▼
+     thin .cmd trigger wrapper
+             │
+             ▼
+     target-network.ps1 mode
+             │
+             ├─ read exact active SSID from netsh output
+             ├─ read Ethernet adapter up/down state
+             ├─ read managed OpenVPN state through nord.ps1 status -JSON
+             │
+             ├─ connect-ethernet: Ethernet up + VPN down ─► nord.ps1 us -tcp
+             ├─ connect-wifi: exact target SSID + VPN down ─► nord.ps1 us -tcp
+             ├─ disconnect-*: no exact target WiFi or Ethernet fallback + automation-source VPN
+             │                 ─► nord.ps1 disconnect (manual/unknown-source VPN is preserved)
+             └─ watchdog: recover missing target-network VPN; disconnect only automation-started
+                           VPN off-target while preserving manual connections
+             │
+             ▼
+     nord.ps1
+       ├─ Acquire-Lock
+       ├─ stop only existing managed OpenVPN process
+       ├─ start OpenVPN hidden with --writepid
+       ├─ wait for Initialization Sequence Completed
+       └─ Release-Lock
 ```
 
 ## Scheduled Tasks
 
 | Task Name | Trigger(s) | Action | Run As | Settings |
 |---|---|---|---|---|
-| `NordVPN-Ethernet-Connect` | Boot (30s delay), SessionUnlock, Event 10000 Type=0 | `on-network-connect.cmd` | Current user | Parallel, StartWhenAvailable |
-| `NordVPN-WiFi-Connect` | Boot (30s delay), SessionUnlock, Event 10000 Type=1 | `on-wifi-connect.cmd` | Current user | Parallel, StartWhenAvailable |
-| `NordVPN-Ethernet-Disconnect` | Event 10001 Type=0 | `on-network-disconnect.cmd` | Current user | Parallel, StartWhenAvailable |
-| `NordVPN-WiFi-Disconnect` | Event 10001 Type=1 | `on-wifi-disconnect.cmd` | Current user | Parallel, StartWhenAvailable |
-| `NordVPN-Watchdog` | Every 5 min, indefinite repetition | `watchdog.cmd` | Current user | Parallel, StartWhenAvailable |
+| `NordVPN-Ethernet-Connect` | Boot (30s delay), logon (15s delay), SessionUnlock, Wired-AutoConfig `15501`, NetworkProfile `10000` fallback | `on-network-connect.cmd` | Current user, HighestAvailable | Parallel, StartWhenAvailable |
+| `NordVPN-WiFi-Connect` | Boot (30s delay), logon (15s delay), SessionUnlock, WLAN-AutoConfig `8001`, NetworkProfile `10000` fallback | `on-wifi-connect.cmd` | Current user, HighestAvailable | Parallel, StartWhenAvailable |
+| `NordVPN-Ethernet-Disconnect` | Wired-AutoConfig `15500`, NetworkProfile `10001` fallback | `on-network-disconnect.cmd` | Current user, HighestAvailable | Parallel, StartWhenAvailable |
+| `NordVPN-WiFi-Disconnect` | WLAN-AutoConfig `8003`, NetworkProfile `10001` fallback | `on-wifi-disconnect.cmd` | Current user, HighestAvailable | Parallel, StartWhenAvailable |
+| `NordVPN-Watchdog` | Every 5 min, indefinite repetition | `watchdog.cmd` | Current user, HighestAvailable | Parallel, StartWhenAvailable |
+
+`HighestAvailable` is deliberate rather than decorative. This implementation launches `openvpn.exe` directly; direct TAP/route/DNS mutation on Windows requires elevated privileges. OpenVPN's Interactive Service is the alternative unprivileged model, but this project does not currently implement the service named-pipe startup protocol, so claiming least-privilege operation would be false. The install target is therefore an administrator-capable personal Windows account.
 
 ## nord.ps1 Architecture
+
+### Managed OpenVPN ownership
+
+OpenVPN supports multiple concurrent processes. This automation therefore does not treat every `openvpn.exe` image as its own tunnel. `nord.ps1` launches OpenVPN with `--writepid`, records the child PID, process start time, and connection source (`manual` or `automation`) in `openvpn-process.json`, and inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary. Status, health, watchdog decisions, and disconnect use that managed-process boundary. Unrelated OpenVPN processes are left running and do not suppress required auto-connect behavior. The watchdog uses the recorded source to avoid tearing down intentional manual off-target use.
 
 ### Lock Mechanism
 
@@ -82,14 +88,14 @@ nord.ps1 <country> [-tcp]
   ├── Locate .ovpn config at ~\.nordvpn\configs\<country>[-tcp].ovpn
   ├── Locate openvpn.exe (checked paths):
   │     ├── C:\Program Files\OpenVPN\bin\openvpn.exe
-  │     ├── C:\Program Files\OpenVPN Connect\openvpn.exe
+  │     ├── C:\Program Files (x86)\OpenVPN\bin\openvpn.exe
   │     ├── ~\AppData\Local\OpenVPN\bin\openvpn.exe
   │     └── PATH fallback
   │
   ├── Acquire-Lock  (returns false if already running)
-  ├── Disconnect-VPN (kill all existing OpenVPN processes)
+  ├── Disconnect-VPN (stop only the existing managed OpenVPN process)
   ├── Start OpenVPN hidden (WindowStyle.Hidden, CreateNoWindow)
-  │     └── --config <file> --auth-user-pass <authfile> --log <file> --auth-nocache
+  │     └── --config <file> --auth-user-pass <authfile> --log <file> --auth-nocache --writepid <pidfile>
   │
   └── Poll log file for status (1s intervals, 45s timeout):
         ├── "Initialization Sequence Completed" → success
@@ -102,21 +108,25 @@ nord.ps1 <country> [-tcp]
 
 ```
 Disconnect-VPN
-  └── Get-Process -Name "openvpn" | ForEach-Object Kill()
+  ├── enumerate Win32_Process rows for openvpn.exe
+  ├── match this automation's config/auth/writepid command-line boundary
+  ├── match PID + process start time recorded in openvpn-process.json
+  ├── stop only those managed processes
+  └── clear openvpn-process.json only when no managed process remains
 ```
 
 ### Health Checks (8 total)
 
 | # | Check | Method | Pass Criteria |
 |---|---|---|---|
-| 1 | Process | `Get-Process -Name "openvpn"` | OpenVPN process is running |
-| 2 | Internet | HTTP GET to ipify.org, google.com, cloudflare.com | At least one returns 200 |
-| 3 | DNS | `Get-DnsClientServerAddress` on TAP/Nord adapter | `103.86.96.100` present |
-| 4 | IPv6 | `Get-NetAdapterBinding -ComponentID ms_tcpip6` | IPv6 disabled on Ethernet/WiFi |
-| 5 | Routes | `Get-NetRoute 0.0.0.0/1` and `128.0.0.0/1` | Both routes via TAP adapter |
+| 1 | Process | `Get-ManagedOpenVpnProcesses` | pass when a managed tunnel is running; informational when intentionally disconnected |
+| 2 | Internet | HTTP request to ipify.org, google.com, cloudflare.com | At least one succeeds |
+| 3 | DNS | `Get-DnsClientServerAddress` on the OpenVPN adapter | `103.86.96.100` or `103.86.99.100` present; skipped when disconnected |
+| 4 | IPv6 | `Get-NetAdapterBinding -ComponentID ms_tcpip6` | IPv6 disabled on Ethernet/WiFi; skipped when bindings cannot be evaluated |
+| 5 | Routes | `Get-NetRoute` on the OpenVPN adapter | complementary `/1` VPN routes present; skipped when disconnected |
 | 6 | Lock | Validate PID in lock file matches running process | Lock file is valid |
-| 7 | krunker.io | `curl.exe` GET with 8s timeout | HTTP 200 or 403 |
-| 8 | chatgpt.com | `curl.exe` GET with 8s timeout | HTTP 200 or 403 |
+| 7 | krunker.io | curl GET with 8s timeout | HTTP 200 or 403 |
+| 8 | chatgpt.com | curl GET with 8s timeout | HTTP 200 or 403 |
 
 ### Reconnect
 
@@ -137,18 +147,11 @@ nord reconnect
 
 ### Routing
 
-All traffic is redirected through the TAP adapter using two complementary default routes:
-
-- `0.0.0.0/1` via TAP (covers 0.0.0.0–127.255.255.255)
-- `128.0.0.0/1` via TAP (covers 128.0.0.0–255.255.255.255)
-
-Both routes have metric 0, ensuring VPN routes take priority over physical adapter defaults.
-
-Push from OpenVPN server: `redirect-gateway def1` which creates these two `/1` routes instead of a single `0.0.0.0/0` to avoid overwriting the physical adapter's default gateway.
+NordVPN servers are expected to push a `redirect-gateway def1` style route configuration. In the common OpenVPN implementation this creates complementary `/1` routes through the VPN interface instead of replacing the physical adapter's default route. This is server-pushed behavior, not locally hard-coded truth; physical verification should inspect the actual routes after connection.
 
 ### DNS
 
-- TAP adapter DNS servers: `103.86.96.100` (primary), `103.86.99.101` (secondary) — NordVPN's non-logging DNS resolvers
+- TAP adapter DNS servers: `103.86.96.100` (primary), `103.86.99.100` (secondary) — NordVPN's non-logging DNS resolvers
 - `block-outside-dns` directive in `.ovpn` config — blocks all DNS queries not directed at the TAP adapter on Windows
 - Prevents DNS leaks even if an application bypasses the VPN interface
 
@@ -160,9 +163,9 @@ Push from OpenVPN server: `redirect-gateway def1` which creates these two `/1` r
 
 ### Protocol
 
-- **TCP** on ports **1231–1234** (with `remote-random` for load balancing)
-- UDP is blocked on the college network; TCP is the only reliable transport
-- OpenVPN falls back across the four port entries on connection failure
+- **TCP** on port **80** in the current NordVPN OpenVPN 2.6 configs
+- UDP uses the current NordVPN OpenVPN 2.6 config endpoint/port (currently port 53 for the bundled deterministic server choices)
+- TCP is the default automation transport because restrictive campus networks commonly interfere with UDP
 
 ## Script Architecture
 
@@ -189,68 +192,46 @@ Push from OpenVPN server: `redirect-gateway def1` which creates these two `/1` r
 | Special commands | `nord monitor` — checks task enabled status; `nord monitor enable` / `nord monitor disable` — toggles scheduled tasks |
 | Passthrough | All other args forwarded to `powershell.exe -File nord.ps1 <args>` |
 
-### on-network-connect.cmd
+### target-network.ps1
 
 | Aspect | Detail |
 |---|---|
-| Path | `C:\Users\<user>\.nordvpn\scripts\on-network-connect.cmd` |
-| Trigger | Task Scheduler on Ethernet connect (Event 10000 Type=0) |
-| Logic | Checks: (1) Is any Ethernet adapter up? (2) Is OpenVPN already running? If Ethernet is up and VPN is down, calls `nord.ps1 us -tcp` |
-| Log | `~\.nordvpn\scripts\connect.log` |
+| Path | `~\.nordvpn\scripts\target-network.ps1` |
+| Purpose | Central conservative network-state evaluator used by every trigger wrapper |
+| Inputs | `connect-ethernet`, `disconnect-ethernet`, `connect-wifi`, `disconnect-wifi`, or `watchdog` mode |
+| Network truth | exact active SSID from `netsh wlan show interfaces`, Ethernet adapter up/down state, and configured target SSID from `target-ssid.txt` |
+| VPN truth | `nord.ps1 status -JSON`, filtered to this automation's managed OpenVPN process boundary |
+| Connect behavior | connect only when the target Ethernet/WiFi state is active and the managed VPN is down |
+| Disconnect behavior | disconnect only automation-started VPN when no target WiFi and no Ethernet fallback remain; preserve VPN when either fallback is active and preserve manual/unknown-source tunnels off-target |
+| Watchdog behavior | recover missing target-network VPN; disconnect automation-started VPN off-target; preserve manual or unknown-source connections |
 
-### on-wifi-connect.cmd
+### Thin trigger wrappers
 
-| Aspect | Detail |
-|---|---|
-| Path | `C:\Users\<user>\.nordvpn\scripts\on-wifi-connect.cmd` |
-| Trigger | Task Scheduler on WiFi connect (Event 10000 Type=1) |
-| Logic | Parses `netsh wlan show interfaces` for SSID; if SSID matches `SSN` and OpenVPN is not running, calls `nord.ps1 us -tcp` |
-| Log | `~\.nordvpn\scripts\wifi-connect.log` |
+| Script | Mode | Log |
+|---|---|---|
+| `on-network-connect.cmd` | `connect-ethernet` | `~\.nordvpn\scripts\connect.log` |
+| `on-network-disconnect.cmd` | `disconnect-ethernet` | `~\.nordvpn\scripts\disconnect.log` |
+| `on-wifi-connect.cmd` | `connect-wifi` | `~\.nordvpn\scripts\wifi-connect.log` |
+| `on-wifi-disconnect.cmd` | `disconnect-wifi` | `~\.nordvpn\scripts\wifi-disconnect.log` |
+| `watchdog.cmd` | `watchdog` | `~\.nordvpn\scripts\watchdog.log` |
 
-### on-network-disconnect.cmd
-
-| Aspect | Detail |
-|---|---|
-| Path | `C:\Users\<user>\.nordvpn\scripts\on-network-disconnect.cmd` |
-| Trigger | Event 10001 Type=0 |
-| Logic | If Ethernet is up → exit (spurious trigger); if WiFi is up → exit (still have connectivity); otherwise → call `nord.ps1 disconnect` |
-| Log | `~\.nordvpn\scripts\disconnect.log` |
-
-### on-wifi-disconnect.cmd
-
-| Aspect | Detail |
-|---|---|
-| Path | `C:\Users\<user>\.nordvpn\scripts\on-wifi-disconnect.cmd` |
-| Trigger | Event 10001 Type=1 |
-| Logic | Reads SSID from `netsh wlan show interfaces`. If SSID matches `SSN` → disconnect VPN. If no SSID found (WiFi fully down) → check Ethernet fallback; if no Ethernet → disconnect VPN. Non-matching SSID → leave VPN connected. |
-| Log | `~\.nordvpn\scripts\wifi-disconnect.log` |
-
-### watchdog.cmd
-
-| Aspect | Detail |
-|---|---|
-| Path | `C:\Users\<user>\.nordvpn\scripts\watchdog.cmd` |
-| Trigger | Task Scheduler every 5 minutes |
-| Logic | Checks: (1) Is Ethernet up OR WiFi connected to `SSN`? (2) Is OpenVPN running? If connected to a known network but VPN is down → reconnect with `nord.ps1 us -tcp` |
-| Log | `~\.nordvpn\scripts\watchdog.log` |
+The `.cmd` files intentionally contain no independent decision tree. They only record that a trigger fired and invoke the central evaluator. This keeps event behavior testable and prevents the previous duplication drift where each trigger implemented different fallback/SSID logic.
 
 ## Security
 
 ### Credential Storage
 
 - Credentials stored in `~\.nordvpn\auth.txt` — **NordVPN service credentials** (username/password from NordAccount manual setup), **not** email/password
-- File format: line 1 = username (32-char alphanumeric), line 2 = password (32-char mixed case)
+- File format: line 1 = manual-setup service username, line 2 = manual-setup service password
 - `auth-nocache` flag passed to OpenVPN — prevents OpenVPN from caching credentials in memory after authentication
 
 ### OpenVPN Configuration
 
-- 40 server configs (20 countries × TCP/UDP) in `~\.nordvpn\configs\`
-- All configs include `block-outside-dns` to prevent DNS leaks
-- TLS authentication with `tls-auth` static key (pre-shared key required before TLS handshake)
+- 40 current OpenVPN 2.6 server configs (20 countries × TCP/UDP) in `~\.nordvpn\configs\`
+- All configs include `block-outside-dns` immediately after `auth-user-pass` to prevent DNS leaks
+- TLS 1.2+ minimum with `tls-crypt` (the control channel is encrypted before authentication)
 - `remote-cert-tls server` — strict server certificate verification
 - `verify-x509-name` — pins connection to a specific server certificate CN
-- `auth SHA512` — HMAC digest algorithm
-- `cipher AES-256-CBC` — data channel encryption
 
 ### What is NOT stored in the repository
 
@@ -263,4 +244,4 @@ Push from OpenVPN server: `redirect-gateway def1` which creates these two `/1` r
 
 - Lock file contains only a PID (numeric, newline-terminated) — no secrets
 - Log files contain OpenVPN connection output only — no credentials logged
-- All scripts run as the current user (no SYSTEM elevation for the VPN process)
+- Tasks run as the configured interactive user rather than SYSTEM. Because OpenVPN is launched directly, they use `HighestAvailable`; on an administrator account the VPN process may therefore run with an elevated token.

@@ -1,3 +1,5 @@
+> **Historical note:** entries below reconstruct earlier sessions and may describe superseded trigger/filtering/process behavior. They are not the current architecture contract. Read `ARCHITECTURE.md` and `README.md` for current behavior.
+
 # Changelog — NordVPN WiFi Auto-Connect
 
 All notable changes to this project are documented by version/session.

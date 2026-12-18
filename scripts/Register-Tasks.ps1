@@ -2,9 +2,8 @@ param(
     [switch]$Disable
 )
 
-$scriptsDir = "$env:USERPROFILE\.nordvpn\scripts"
-$nordPs1 = "$env:USERPROFILE\.nordvpn\nord.ps1"
-$username = $env:USERNAME
+$username = if ($env:USERDOMAIN -and $env:USERNAME) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+$usernameXml = [System.Security.SecurityElement]::Escape($username)
 $tasks = @(
     @{Name='NordVPN-Ethernet-Connect'; Cmd='on-network-connect.cmd'}
     @{Name='NordVPN-WiFi-Connect'; Cmd='on-wifi-connect.cmd'}
@@ -15,48 +14,37 @@ $tasks = @(
 
 function Disable-AllTasks {
     Write-Host "Disabling all NordVPN tasks..." -ForegroundColor Yellow
+    $disableFailures = @()
     foreach ($t in $tasks) {
         $taskName = $t.Name
         $taskPath = "\$taskName"
-        $existing = schtasks /query /tn $taskPath 2>$null
+        schtasks /query /tn $taskPath >$null 2>&1
         if ($LASTEXITCODE -eq 0) {
-            schtasks /change /tn $taskPath /disable
-            Write-Host "  Disabled: $taskName" -ForegroundColor Gray
+            schtasks /change /tn $taskPath /disable >$null 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "  Disabled: $taskName" -ForegroundColor Gray
+            } else {
+                Write-Host "  FAILED: $taskName" -ForegroundColor Red
+                $disableFailures += $taskName
+            }
         } else {
             Write-Host "  Not found: $taskName" -ForegroundColor DarkGray
         }
     }
+    if ($disableFailures.Count -gt 0) {
+        Write-Host "FAILED: could not disable $($disableFailures.Count) task(s)." -ForegroundColor Red
+        return 1
+    }
     Write-Host "All tasks disabled." -ForegroundColor Green
+    return 0
 }
 
 if ($Disable) {
-    Disable-AllTasks
-    exit 0
+    $disableExitCode = Disable-AllTasks | Select-Object -Last 1
+    exit ([int]$disableExitCode)
 }
 
 Write-Host "Registering NordVPN Task Scheduler tasks..." -ForegroundColor Cyan
-
-foreach ($t in $tasks) {
-    $taskName = $t.Name
-    $taskPath = "\$taskName"
-    $cmd = $t.Cmd
-
-    schtasks /delete /f /tn $taskPath 2>$null
-    if ($LASTEXITCODE -eq 0 -or $true) { $null = $true }
-}
-
-function New-TaskXml {
-    param([string]$TaskName)
-
-    $actionCmd = "%USERPROFILE%\.nordvpn\scripts\$($scriptsDir -replace '.*\\','')"
-    if ($TaskName -eq 'NordVPN-Ethernet-Connect') {
-        $cmd
-    } elseif ($TaskName -eq 'NordVPN-WiFi-Connect') {
-        $cmd
-    } else {
-        $cmd
-    }
-}
 
 $ethernetConnectXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
@@ -71,18 +59,28 @@ $ethernetConnectXml = @"
     </BootTrigger>
     <SessionStateChangeTrigger>
       <Enabled>true</Enabled>
-      <StateChange>8</StateChange>
+      <UserId>$usernameXml</UserId>
+      <StateChange>SessionUnlock</StateChange>
     </SessionStateChangeTrigger>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$usernameXml</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10000 and (Level=4 or Level=0)]] and *[EventData[Data[@Name='InterfaceType']='0']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-Wired-AutoConfig/Operational"&gt;&lt;Select Path="Microsoft-Windows-Wired-AutoConfig/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-Wired-AutoConfig'] and EventID=15501]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10000]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$username</UserId>
+      <UserId>$usernameXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -117,18 +115,28 @@ $wifiConnectXml = @"
     </BootTrigger>
     <SessionStateChangeTrigger>
       <Enabled>true</Enabled>
-      <StateChange>8</StateChange>
+      <UserId>$usernameXml</UserId>
+      <StateChange>SessionUnlock</StateChange>
     </SessionStateChangeTrigger>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>$usernameXml</UserId>
+      <Delay>PT15S</Delay>
+    </LogonTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10000 and (Level=4 or Level=0)]] and *[EventData[Data[@Name='InterfaceType']='1']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-WLAN-AutoConfig/Operational"&gt;&lt;Select Path="Microsoft-Windows-WLAN-AutoConfig/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-WLAN-AutoConfig'] and EventID=8001]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10000]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$username</UserId>
+      <UserId>$usernameXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -159,14 +167,18 @@ $ethernetDisconnectXml = @"
   <Triggers>
     <EventTrigger>
       <Enabled>true</Enabled>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10001 and (Level=4 or Level=0)]] and *[EventData[Data[@Name='InterfaceType']='0']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-Wired-AutoConfig/Operational"&gt;&lt;Select Path="Microsoft-Windows-Wired-AutoConfig/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-Wired-AutoConfig'] and EventID=15500]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10001]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$username</UserId>
+      <UserId>$usernameXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -197,14 +209,18 @@ $wifiDisconnectXml = @"
   <Triggers>
     <EventTrigger>
       <Enabled>true</Enabled>
-      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10001 and (Level=4 or Level=0)]] and *[EventData[Data[@Name='InterfaceType']='1']]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-WLAN-AutoConfig/Operational"&gt;&lt;Select Path="Microsoft-Windows-WLAN-AutoConfig/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-WLAN-AutoConfig'] and EventID=8003]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+    </EventTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"&gt;&lt;Select Path="Microsoft-Windows-NetworkProfile/Operational"&gt;*[System[Provider[@Name='Microsoft-Windows-NetworkProfile'] and EventID=10001]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$username</UserId>
+      <UserId>$usernameXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -248,9 +264,9 @@ $watchdogXml = @"
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>$username</UserId>
+      <UserId>$usernameXml</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>
@@ -272,34 +288,53 @@ $watchdogXml = @"
 </Task>
 "@
 
+function Register-TaskXml {
+    param(
+        [string]$TaskName,
+        [string]$Xml,
+        [string]$UserName
+    )
+
+    $tmp = Join-Path $env:TEMP ("_task_" + ($TaskName -replace '[^\w-]', '_') + ".xml")
+    try {
+        $Xml | Out-File -FilePath $tmp -Encoding Unicode
+        $output = schtasks /create /tn "\$TaskName" /xml $tmp /ru $UserName /f 2>&1
+        $exitCode = $LASTEXITCODE
+        if ($exitCode -eq 0) {
+            Write-Host "  Created: $TaskName" -ForegroundColor Green
+            return $true
+        }
+
+        Write-Host "  FAILED: $TaskName" -ForegroundColor Red
+        $output | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkRed }
+        return $false
+    } finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$results = @()
+
 Write-Host "Creating NordVPN-Ethernet-Connect..." -ForegroundColor Cyan
-$tmp = "$env:TEMP\_task_ethernet_connect.xml"
-$ethernetConnectXml | Out-File -FilePath $tmp -Encoding Unicode
-schtasks /create /tn "\NordVPN-Ethernet-Connect" /xml $tmp /ru $username /f
-Remove-Item $tmp -Force
+$results += Register-TaskXml -TaskName 'NordVPN-Ethernet-Connect' -Xml $ethernetConnectXml -UserName $username
 
 Write-Host "Creating NordVPN-WiFi-Connect..." -ForegroundColor Cyan
-$tmp = "$env:TEMP\_task_wifi_connect.xml"
-$wifiConnectXml | Out-File -FilePath $tmp -Encoding Unicode
-schtasks /create /tn "\NordVPN-WiFi-Connect" /xml $tmp /ru $username /f
-Remove-Item $tmp -Force
+$results += Register-TaskXml -TaskName 'NordVPN-WiFi-Connect' -Xml $wifiConnectXml -UserName $username
 
 Write-Host "Creating NordVPN-Ethernet-Disconnect..." -ForegroundColor Cyan
-$tmp = "$env:TEMP\_task_ethernet_disconnect.xml"
-$ethernetDisconnectXml | Out-File -FilePath $tmp -Encoding Unicode
-schtasks /create /tn "\NordVPN-Ethernet-Disconnect" /xml $tmp /ru $username /f
-Remove-Item $tmp -Force
+$results += Register-TaskXml -TaskName 'NordVPN-Ethernet-Disconnect' -Xml $ethernetDisconnectXml -UserName $username
 
 Write-Host "Creating NordVPN-WiFi-Disconnect..." -ForegroundColor Cyan
-$tmp = "$env:TEMP\_task_wifi_disconnect.xml"
-$wifiDisconnectXml | Out-File -FilePath $tmp -Encoding Unicode
-schtasks /create /tn "\NordVPN-WiFi-Disconnect" /xml $tmp /ru $username /f
-Remove-Item $tmp -Force
+$results += Register-TaskXml -TaskName 'NordVPN-WiFi-Disconnect' -Xml $wifiDisconnectXml -UserName $username
 
 Write-Host "Creating NordVPN-Watchdog..." -ForegroundColor Cyan
-$tmp = "$env:TEMP\_task_watchdog.xml"
-$watchdogXml | Out-File -FilePath $tmp -Encoding Unicode
-schtasks /create /tn "\NordVPN-Watchdog" /xml $tmp /ru $username /f
-Remove-Item $tmp -Force
+$results += Register-TaskXml -TaskName 'NordVPN-Watchdog' -Xml $watchdogXml -UserName $username
+
+$failedCount = @($results | Where-Object { $_ -eq $false }).Count
+if ($failedCount -gt 0) {
+    Write-Host "FAILED: $failedCount of 5 NordVPN tasks could not be registered." -ForegroundColor Red
+    exit 1
+}
 
 Write-Host "SUCCESS: All 5 NordVPN tasks registered." -ForegroundColor Green
+exit 0

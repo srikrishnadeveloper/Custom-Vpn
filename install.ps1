@@ -11,7 +11,13 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $NordDir = "$env:USERPROFILE\.nordvpn"
 $ConfigDir = "$NordDir\configs"
 $ScriptsDir = "$NordDir\scripts"
-$ErrorLog = @()
+$GuiDir = "$NordDir\gui"
+$script:ErrorLog = @()
+
+if (-not $Uninstall -and ($WifiSSID.Contains('"') -or $WifiSSID -match "[`r`n]")) {
+    Write-Error "WifiSSID cannot contain quotation marks or line breaks."
+    exit 1
+}
 
 function Write-ProgressMsg {
     param([string]$Message)
@@ -43,13 +49,16 @@ function Write-ErrorMsg {
 
 function Write-LogError {
     param([string]$Message)
-    $global:ErrorLog += $Message
+    $script:ErrorLog += $Message
     Write-ErrorMsg $Message
 }
 
 function Remove-Task {
     param([string]$Name)
-    schtasks /delete /f /tn "\$Name" 2>$null
+    schtasks /query /tn "\$Name" >$null 2>&1
+    if ($LASTEXITCODE -ne 0) { return $true }
+    schtasks /delete /f /tn "\$Name" >$null 2>&1
+    return ($LASTEXITCODE -eq 0)
 }
 
 # Uninstall mode
@@ -63,10 +72,25 @@ if ($Uninstall) {
         "NordVPN-WiFi-Disconnect",
         "NordVPN-Watchdog"
     )
+    $taskRemoveFailures = @()
     foreach ($tn in $taskNames) {
-        Remove-Task -Name $tn
+        if (-not (Remove-Task -Name $tn)) { $taskRemoveFailures += $tn }
     }
-    Write-Success "Scheduled tasks removed."
+    if ($taskRemoveFailures.Count -eq 0) {
+        Write-Success "Scheduled tasks removed."
+    } else {
+        Write-LogError "Failed to remove scheduled task(s): $($taskRemoveFailures -join ', ')"
+    }
+
+    $nordScript = "$NordDir\nord.ps1"
+    if (Test-Path $nordScript) {
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $nordScript disconnect >$null 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Success "Disconnected managed OpenVPN tunnel before removal."
+        } else {
+            Write-WarningMsg "Managed disconnect exited with code $LASTEXITCODE; removal continues, but an existing tunnel may remain until sign-out/reboot."
+        }
+    }
 
     if (Test-Path $NordDir) {
         try {
@@ -93,6 +117,7 @@ if ($Uninstall) {
     Write-Host "Uninstall complete." -ForegroundColor Green
     Write-Host "Note: IPv6 settings were not reverted. Re-enable via:" -ForegroundColor Yellow
     Write-Host "  Get-NetAdapterBinding -ComponentID ms_tcpip6 | Enable-NetAdapterBinding -ComponentID ms_tcpip6 -Confirm:`$false" -ForegroundColor White
+    if ($ErrorLog.Count -gt 0) { exit 1 }
     exit 0
 }
 
@@ -102,8 +127,13 @@ $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $IsAdmin) {
     Write-WarningMsg "Not running as administrator. Restarting with elevated rights..."
     $elevatedArgs = @()
-    if ($NordUser) { $elevatedArgs += "-NordUser `"$NordUser`"" }
-    if ($NordPass) { $elevatedArgs += "-NordPass `"$NordPass`"" }
+    if ($NordUser -or $NordPass) {
+        if ($Silent) {
+            Write-ErrorMsg "Credentials cannot be forwarded securely through self-elevation. Rerun this installer from an already elevated PowerShell terminal when using -Silent with credentials."
+            exit 1
+        }
+        Write-WarningMsg "Credentials are not forwarded through the elevation command line; enter them again after the elevated installer starts."
+    }
     if ($WifiSSID -ne "SSN") { $elevatedArgs += "-WifiSSID `"$WifiSSID`"" }
     if ($Silent) { $elevatedArgs += "-Silent" }
     if ($SkipOpenVPN) { $elevatedArgs += "-SkipOpenVPN" }
@@ -162,6 +192,9 @@ try {
             Copy-Item -Path $file.FullName -Destination "$ConfigDir\$($file.Name)" -Force
         }
         Write-Success "Copied $($ovpnFiles.Count) .ovpn configuration files."
+        if ($ovpnFiles.Count -ne 40) {
+            Write-WarningMsg "Expected 40 canonical .ovpn files but found $($ovpnFiles.Count); country/protocol coverage may be incomplete."
+        }
     } else {
         Write-WarningMsg "No .ovpn files found in $ovpnSourceDir"
     }
@@ -180,6 +213,22 @@ try {
         Write-WarningMsg "nord.ps1 not found in installer directory."
     }
 
+    $targetNetworkScript = Get-ChildItem -Path (Join-Path $ScriptDir "scripts") -Filter "target-network.ps1" -File -ErrorAction SilentlyContinue
+    if ($targetNetworkScript) {
+        Copy-Item -Path $targetNetworkScript.FullName -Destination "$ScriptsDir\target-network.ps1" -Force
+        Write-Success "Copied target-network.ps1"
+    } else {
+        Write-LogError "target-network.ps1 not found in installer directory."
+    }
+
+    $registerTasksSource = Get-ChildItem -Path (Join-Path $ScriptDir "scripts") -Filter "Register-Tasks.ps1" -File -ErrorAction SilentlyContinue
+    if ($registerTasksSource) {
+        Copy-Item -Path $registerTasksSource.FullName -Destination "$ScriptsDir\Register-Tasks.ps1" -Force
+        Write-Success "Copied Register-Tasks.ps1"
+    } else {
+        Write-WarningMsg "Register-Tasks.ps1 not found in installer directory."
+    }
+
     $cmdScripts = Get-ChildItem -Path (Join-Path $ScriptDir "scripts") -Filter "*.cmd" -File -ErrorAction SilentlyContinue
     if ($cmdScripts.Count -gt 0) {
         foreach ($file in $cmdScripts) {
@@ -188,6 +237,32 @@ try {
         Write-Success "Copied $($cmdScripts.Count) .cmd script files."
     } else {
         Write-WarningMsg "No .cmd files found in installer directory."
+    }
+
+    foreach ($supportName in @("Fix-Permissions.ps1", "Disable-IPv6.ps1", "Download-Configs.ps1")) {
+        $supportScript = Join-Path (Join-Path $ScriptDir "scripts") $supportName
+        if (Test-Path -LiteralPath $supportScript) {
+            Copy-Item -Path $supportScript -Destination "$ScriptsDir\$supportName" -Force
+            Write-Success "Copied $supportName"
+        } else {
+            Write-WarningMsg "$supportName not found in installer directory."
+        }
+    }
+
+    $guiSourceDir = Join-Path $ScriptDir "gui"
+    if (Test-Path -LiteralPath $guiSourceDir) {
+        New-Item -ItemType Directory -Path $GuiDir -Force | Out-Null
+        foreach ($guiName in @("nord-gui.ps1", "nord-gui.bat", "nord-version.ps1")) {
+            $guiSource = Join-Path $guiSourceDir $guiName
+            if (Test-Path -LiteralPath $guiSource) {
+                Copy-Item -Path $guiSource -Destination "$GuiDir\$guiName" -Force
+            } else {
+                Write-WarningMsg "$guiName not found in installer directory."
+            }
+        }
+        Write-Success "Copied GUI operator utility"
+    } else {
+        Write-WarningMsg "GUI directory not found in installer directory."
     }
 } catch {
     Write-LogError "Failed to copy scripts: $_"
@@ -205,12 +280,19 @@ if ($NordUser -and $NordPass) {
     }
 } elseif (-not $Silent) {
     try {
-        $inputUser = Read-Host "Enter NordVPN username (email or service credentials)"
+        $inputUser = Read-Host "Enter NordVPN service credential username (not your account email)"
         $inputPass = Read-Host "Enter NordVPN password" -AsSecureString
         $BSTR = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($inputPass)
-        $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($BSTR)
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($BSTR)
-        "$inputUser`n$plainPass" | Out-File -FilePath $AuthFile -Encoding ascii -Force
+        try {
+            $plainPass = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($BSTR)
+            if ([string]::IsNullOrWhiteSpace($inputUser) -or [string]::IsNullOrWhiteSpace($plainPass)) {
+                throw "NordVPN service username and password cannot be empty."
+            }
+            "$inputUser`n$plainPass" | Out-File -FilePath $AuthFile -Encoding ascii -Force
+            $plainPass = $null
+        } finally {
+            [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($BSTR)
+        }
         Write-Success "Credentials written to $AuthFile"
     } catch {
         Write-LogError "Failed to prompt for credentials: $_"
@@ -220,47 +302,39 @@ if ($NordUser -and $NordPass) {
 }
 
 # Step 7: WiFi SSID
-Write-ProgressMsg "Updating WiFi SSID references..."
-$onConnectCmd = "$ScriptsDir\on-wifi-connect.cmd"
-$onDisconnectCmd = "$ScriptsDir\on-wifi-disconnect.cmd"
-if ($WifiSSID -ne "SSN") {
-    try {
-        if (Test-Path $onConnectCmd) {
-            (Get-Content $onConnectCmd) -replace "SSN", $WifiSSID | Set-Content $onConnectCmd -Force
-            Write-Success "Updated SSID in on-wifi-connect.cmd"
-        } else {
-            Write-WarningMsg "on-wifi-connect.cmd not found at $onConnectCmd"
-        }
-        if (Test-Path $onDisconnectCmd) {
-            (Get-Content $onDisconnectCmd) -replace "SSN", $WifiSSID | Set-Content $onDisconnectCmd -Force
-            Write-Success "Updated SSID in on-wifi-disconnect.cmd"
-        } else {
-            Write-WarningMsg "on-wifi-disconnect.cmd not found at $onDisconnectCmd"
-        }
-    } catch {
-        Write-LogError "Failed to update SSID in scripts: $_"
+Write-ProgressMsg "Saving target WiFi SSID..."
+try {
+    if ([string]::IsNullOrWhiteSpace($WifiSSID)) {
+        throw "Target WiFi SSID cannot be empty."
     }
-} else {
-    Write-ProgressMsg "Using default SSID 'SSN'."
+    $WifiSSID.Trim() | Out-File -FilePath "$NordDir\target-ssid.txt" -Encoding utf8 -Force
+    Write-Success "Target WiFi SSID saved as '$($WifiSSID.Trim())'."
+} catch {
+    Write-LogError "Failed to save target WiFi SSID: $_"
 }
 
-# Step 8: Create temp auth.txt placeholder
-Write-ProgressMsg "Ensuring auth.txt exists for file-existence checks..."
-try {
-    if (-not (Test-Path $AuthFile)) {
-        "placeholder_username`nplaceholder_password" | Out-File -FilePath $AuthFile -Encoding ascii -Force
-        Write-Success "Placeholder auth.txt created."
-    } else {
-        Write-ProgressMsg "auth.txt already exists."
+# Step 8: Protect credentials and report missing credentials honestly
+if (Test-Path $AuthFile) {
+    try {
+        $account = if ($env:USERDOMAIN -and $env:USERNAME) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+        icacls $AuthFile /inheritance:r /grant:r "${account}:(R,W)" "SYSTEM:F" "Administrators:F" | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Success "Restricted auth.txt permissions to the current user, SYSTEM, and Administrators."
+        } else {
+            Write-WarningMsg "Could not restrict auth.txt permissions with icacls."
+        }
+    } catch {
+        Write-WarningMsg "Could not restrict auth.txt permissions: $_"
     }
-} catch {
-    Write-LogError "Failed to create placeholder auth.txt: $_"
+} else {
+    Write-WarningMsg "auth.txt was not created. NordVPN service credentials are required before connecting."
 }
 
 # Step 9: Disable IPv6
-Write-ProgressMsg "Disabling IPv6 on all network adapters..."
+Write-ProgressMsg "Disabling IPv6 on Ethernet/WiFi adapters..."
 try {
-    $adapters = Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue
+    $adapters = Get-NetAdapterBinding -ComponentID ms_tcpip6 -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(Ethernet|Wi-?Fi)' }
     if ($adapters) {
         $disabledCount = 0
         foreach ($adapter in $adapters) {
@@ -290,7 +364,7 @@ Write-ProgressMsg "Registering scheduled tasks..."
 $registerTasksScript = Join-Path (Join-Path $ScriptDir "scripts") "Register-Tasks.ps1"
 try {
     if (Test-Path $registerTasksScript) {
-        & $registerTasksScript
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $registerTasksScript
         if ($LASTEXITCODE -eq 0) {
             Write-Success "Scheduled tasks registered successfully."
         } else {
@@ -337,7 +411,7 @@ Write-ProgressMsg "Running health check..."
 try {
     $nordScript = "$NordDir\nord.ps1"
     if (Test-Path $nordScript) {
-        $healthResult = & $nordScript health 2>&1
+        $healthResult = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $nordScript health 2>&1
         if ($LASTEXITCODE -eq 0) {
             Write-Success "Health check passed."
         } else {
@@ -387,9 +461,9 @@ if (-not (Test-Path $nordCmdDest)) {
 }
 Write-Host "    [ ] Reboot to finalize IPv6 changes" -ForegroundColor Yellow
 Write-Host ""
-Write-Host "  To test:  & `"$NordDir\nord.ps1`" health" -ForegroundColor White
-Write-Host "  To connect:  & `"$NordDir\nord.ps1`" connect" -ForegroundColor White
-Write-Host "  To disconnect:  & `"$NordDir\nord.ps1`" disconnect" -ForegroundColor White
+Write-Host "  To test:  powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$NordDir\nord.ps1`" health" -ForegroundColor White
+Write-Host "  To connect:  powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$NordDir\nord.ps1`" us -tcp" -ForegroundColor White
+Write-Host "  To disconnect:  powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$NordDir\nord.ps1`" disconnect" -ForegroundColor White
 Write-Host ""
 
 if ($ErrorLog.Count -gt 0) {

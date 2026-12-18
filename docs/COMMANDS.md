@@ -6,7 +6,7 @@
 |---|---|---|
 | `nord <country>` | Connect to a country server (auto UDP) | `nord us` |
 | `nord <country> -tcp` | Connect using TCP protocol | `nord us -tcp` |
-| `nord disconnect` | Disconnect VPN | `nord disconnect` |
+| `nord disconnect` | Disconnect only the managed OpenVPN process owned by this automation | `nord disconnect` |
 | `nord status` | Show connection status + IP | `nord status` |
 | `nord list` | List available countries | `nord list` |
 | `nord health` | Full 8-point health check | `nord health` |
@@ -19,11 +19,13 @@
 
 | Task | Trigger | Action |
 |---|---|---|
-| NordVPN-Ethernet-Connect | Boot + SessionUnlock + Event 10000 Type=0 | on-network-connect.cmd |
-| NordVPN-WiFi-Connect | Boot + SessionUnlock + Event 10000 Type=1 | on-wifi-connect.cmd |
-| NordVPN-Ethernet-Disconnect | Event 10001 Type=0 | on-network-disconnect.cmd |
-| NordVPN-WiFi-Disconnect | Event 10001 Type=1 | on-wifi-disconnect.cmd |
+| NordVPN-Ethernet-Connect | Boot + logon + SessionUnlock + Wired-AutoConfig `15501` + NetworkProfile `10000` fallback | on-network-connect.cmd |
+| NordVPN-WiFi-Connect | Boot + logon + SessionUnlock + WLAN-AutoConfig `8001` + NetworkProfile `10000` fallback | on-wifi-connect.cmd |
+| NordVPN-Ethernet-Disconnect | Wired-AutoConfig `15500` + NetworkProfile `10001` fallback | on-network-disconnect.cmd |
+| NordVPN-WiFi-Disconnect | WLAN-AutoConfig `8003` + NetworkProfile `10001` fallback | on-wifi-disconnect.cmd |
 | NordVPN-Watchdog | Every 5 minutes | watchdog.cmd |
+
+The `.cmd` wrappers do not independently decide network state. They invoke `target-network.ps1`, which checks the exact active SSID, physical Ethernet state, managed OpenVPN state, and connection source before connecting or disconnecting. Automatic disconnect applies only to explicit automation-started tunnels; manual/unknown-source tunnels are preserved off-target.
 
 ## Task Management Commands
 

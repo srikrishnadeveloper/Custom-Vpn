@@ -1,4 +1,7 @@
-﻿=== NORDVPN AUTO-CONNECT STATE PROOF ===
+=== HISTORICAL PROOF SNAPSHOT — SUPERSEDED ===
+This June 2026 snapshot predates the current managed-process ownership, layered event, source-aware watchdog, and OpenVPN 2.6 config architecture. It is retained as historical evidence only, not as current validation.
+
+=== NORDVPN AUTO-CONNECT STATE PROOF ===
 2026-06-28 17:20:23
 
 --- COMMAND 1: nord.ps1 status ---

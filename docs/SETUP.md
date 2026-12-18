@@ -1,8 +1,6 @@
 # NordVPN Auto-Connect — Windows Setup Guide
 
-Clean install guide for Windows 10/11.
-
----
+Clean install guide for Windows 10/11. The installer is the canonical path; do not copy stale task XML from this document into Task Scheduler.
 
 ## 1 — Install OpenVPN
 
@@ -12,417 +10,160 @@ Download the community installer:
 https://openvpn.net/community-downloads/
 ```
 
-Run the installer. Accept defaults. **Do not** change the install path.
+Run the installer, accept the defaults, and reboot after installation. The automation also checks common per-user/PATH locations, but the default `C:\Program Files\OpenVPN\bin\openvpn.exe` is the least surprising setup.
 
-Reboot after installation completes.
+## 2 — Get NordVPN service credentials
 
----
-
-## 2 — Create directory structure
-
-Open PowerShell as Administrator and run:
-
-```
-mkdir "$env:USERPROFILE\.nordvpn\configs"
-mkdir "$env:USERPROFILE\.nordvpn\scripts"
-```
-
----
-
-## 3 — Get NordVPN credentials
-
-1. Go to https://my.nordaccount.com
+1. Go to <https://my.nordaccount.com>
 2. Sign in
-3. Services > NordVPN > Manual setup
-4. Copy the **service username** (looks like `12345678`, **not** your email address)
-5. Copy the **service password**
+3. Open **Services → NordVPN → Manual setup**
+4. Copy the **service username** and **service password**
 
-Create the auth file:
+These are manual-setup service credentials, not necessarily your Nord account email address. OpenVPN reads them from plaintext `%USERPROFILE%\.nordvpn\auth.txt` because that is what `--auth-user-pass` requires. Treat the file as a local secret; do not commit it, share it, or store it in the repository.
 
-```
-$user = Read-Host "Enter NordVPN service username"
-$pass = Read-Host -AsSecureString "Enter NordVPN service password"
-$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($pass)
-$plain = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-"$user`n$plain" | Out-File -FilePath "$env:USERPROFILE\.nordvpn\auth.txt" -Encoding Ascii -NoNewline
-```
+## 3 — Run the installer
 
-Verify:
+Open PowerShell as Administrator in the repository root and run:
 
-```
-Get-Content "$env:USERPROFILE\.nordvpn\auth.txt"
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-You should see exactly two lines — username on line 1, password on line 2. No extra whitespace, no BOM, no trailing blank line.
+The installer:
 
----
+- creates `%USERPROFILE%\.nordvpn`
+- copies the 40 canonical `.ovpn` configs, canonical `nord.ps1`, `target-network.ps1`, thin `.cmd` trigger wrappers, and task repair script
+- writes `auth.txt` if credentials are supplied or entered, then restricts it with `icacls` to the current user, SYSTEM, and Administrators
+- writes the exact target WiFi SSID to `target-ssid.txt`
+- disables IPv6 on adapters to reduce tunnel leakage
+- registers the five scheduled tasks through `scripts/Register-Tasks.ps1`
+- installs `C:\Windows\nord.cmd` when administrator rights allow it
+- exits nonzero when important steps failed
 
-## 4 — Copy config files
+You can pass parameters non-interactively, but command-line credentials can be visible to local process inspection while the installer runs:
 
-```
-$src = "C:\Users\srik2\Desktop\Projects\Wi-Fi\scripts"
-Copy-Item -Path "$src\*.ovpn" -Destination "$env:USERPROFILE\.nordvpn\configs\"
-```
-
-Verify:
-
-```
-Get-ChildItem "$env:USERPROFILE\.nordvpn\configs\*.ovpn"
-```
-
----
-
-## 5 — Copy scripts
-
-```
-$src = "C:\Users\srik2\Desktop\Projects\Wi-Fi\scripts"
-Copy-Item -Path "$src\nord.ps1" -Destination "$env:USERPROFILE\.nordvpn\nord.ps1"
-Copy-Item -Path "$src\*.cmd" -Destination "$env:USERPROFILE\.nordvpn\scripts\"
+```powershell
+.\install.ps1 -NordUser "service-username" -NordPass "service-password" -WifiSSID "SSN"
 ```
 
-Verify:
+Omit `-NordUser`/`-NordPass` if you prefer the interactive secure-string prompt. If the installer has to elevate itself, credentials are intentionally not forwarded through the elevation command line; enter them again in the elevated installer or start PowerShell elevated first.
 
-```
-Get-ChildItem "$env:USERPROFILE\.nordvpn" -Recurse
-```
+## 4 — Verify installed layout
 
 Expected layout:
 
 ```
-.nordvpn\
+%USERPROFILE%\.nordvpn\
 ├── auth.txt
+├── target-ssid.txt
 ├── nord.ps1
 ├── configs\
-│   └── us-tcp.ovpn
-└── scripts\
-    ├── nord.cmd
-    ├── on-network-connect.cmd
-    ├── on-network-disconnect.cmd
-    ├── on-wifi-connect.cmd
-    ├── on-wifi-disconnect.cmd
-    └── watchdog.cmd
+│   ├── us-tcp.ovpn
+│   └── ... other country configs
+├── scripts\
+│   ├── target-network.ps1
+│   ├── Register-Tasks.ps1
+│   ├── Fix-Permissions.ps1
+│   ├── Disable-IPv6.ps1
+│   ├── Download-Configs.ps1
+│   ├── on-network-connect.cmd
+│   ├── on-network-disconnect.cmd
+│   ├── on-wifi-connect.cmd
+│   ├── on-wifi-disconnect.cmd
+│   └── watchdog.cmd
+└── gui\
+    ├── nord-gui.ps1
+    ├── nord-gui.bat
+    └── nord-version.ps1
 ```
 
----
+`auth.txt` must contain exactly the service username on line 1 and service password on line 2. `target-ssid.txt` must contain only the exact target WiFi SSID on its first non-empty line.
 
-## 6 — Install CLI wrapper
+## 5 — Understand what gets registered
 
-**Option A — System-wide (requires Administrator):**
+The tasks use media-specific events when available plus broader NetworkProfile fallback events:
 
-```
-Copy-Item -Path "$env:USERPROFILE\.nordvpn\scripts\nord.cmd" -Destination "C:\Windows\nord.cmd"
-```
+| Task | Fast trigger | Fallback trigger | Purpose |
+|---|---|---|---|
+| `NordVPN-Ethernet-Connect` | Wired-AutoConfig `15501` | NetworkProfile `10000` | connect when physical Ethernet is up |
+| `NordVPN-Ethernet-Disconnect` | Wired-AutoConfig `15500` | NetworkProfile `10001` | evaluate Ethernet loss |
+| `NordVPN-WiFi-Connect` | WLAN-AutoConfig `8001` | NetworkProfile `10000` | connect when exact target SSID is active |
+| `NordVPN-WiFi-Disconnect` | WLAN-AutoConfig `8003` | NetworkProfile `10001` | evaluate target WiFi loss |
+| `NordVPN-Watchdog` | every 5 minutes | — | recover missed connects and disconnect only automation-started off-target tunnels |
 
-Now `nord` is available from any Command Prompt.
+Both connect tasks also include boot, logon, and session-unlock recovery triggers; those are recovery opportunities, not proof of network state.
 
-**Option B — Add to PATH (no admin):**
+Network events are wake-up signals, not truth. Every wrapper invokes `target-network.ps1`, which checks the live physical Ethernet state, exact active WiFi SSID, managed OpenVPN state, and recorded connection source before acting. That evaluator preserves the tunnel if either target WiFi or Ethernet fallback remains active, and it preserves manual/unknown-source tunnels even when the target network is absent.
 
-```
-$path = [Environment]::GetEnvironmentVariable("PATH", "User")
-$nord = "$env:USERPROFILE\.nordvpn"
-if ($path -notlike "*$nord*") {
-    [Environment]::SetEnvironmentVariable("PATH", "$path;$nord", "User")
-}
-```
+Ethernet cannot be tied to an SSID. In this product's explicit scope, any physical Ethernet connection is treated as the trusted campus Ethernet network; wireless is trusted only when the active SSID exactly matches `target-ssid.txt`.
 
-Then close and reopen your terminal, or run:
+## 6 — Verify operation
 
-```
-$env:PATH = "$env:PATH;$env:USERPROFILE\.nordvpn"
-```
-
-After either option, verify:
+From Command Prompt or PowerShell:
 
 ```
 nord list
-```
-
-You should see available server codes.
-
----
-
-## 7 — Disable IPv6
-
-Run in PowerShell as Administrator:
-
-```
-Get-NetAdapterBinding -Name "Ethernet","WiFi" -ComponentID ms_tcpip6 | Disable-NetAdapterBinding -PassThru
-```
-
-Verify:
-
-```
-Get-NetAdapterBinding -Name "Ethernet","WiFi" -ComponentID ms_tcpip6 | Select-Object Name, ComponentID, Enabled
-```
-
-Every row should show `Enabled: False`.
-
----
-
-## 8 — Register scheduled tasks
-
-Run each block in PowerShell **as Administrator**.
-
-### Task 1 — Ethernet-Connect
-
-Triggered at startup, user logon, and when Ethernet comes up.
-
-```
-@'
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Connects NordVPN when Ethernet is available</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <BootTrigger>
-      <Enabled>true</Enabled>
-    </BootTrigger>
-    <LogonTrigger>
-      <UserId>SYSTEM</UserId>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-    <EventTrigger>
-      <Subscription><QueryList><Query Id="0" Path="Microsoft-Windows-NetworkProfile/Operational"><Select Path="Microsoft-Windows-NetworkProfile/Operational">*[System[EventID=10000]]</Select></Query></QueryList></Subscription>
-      <Enabled>true</Enabled>
-    </EventTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>SYSTEM</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <Enabled>true</Enabled>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>C:\Windows\System32\cmd.exe</Command>
-      <Arguments>/c "%USERPROFILE%\.nordvpn\scripts\on-network-connect.cmd"</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-'@ | Out-File -FilePath "$env:TEMP\nord-eth-connect.xml" -Encoding Unicode
-
-schtasks /create /tn "NordVPN-Ethernet-Connect" /xml "$env:TEMP\nord-eth-connect.xml" /f
-```
-
-### Task 2 — WiFi-Connect
-
-Triggered at startup, user logon, and when WiFi connects.
-
-```
-@'
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Connects NordVPN on SSN WiFi</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <BootTrigger>
-      <Enabled>true</Enabled>
-    </BootTrigger>
-    <LogonTrigger>
-      <UserId>SYSTEM</UserId>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-    <EventTrigger>
-      <Subscription><QueryList><Query Id="0" Path="Microsoft-Windows-WLAN-AutoConfig/Operational"><Select Path="Microsoft-Windows-WLAN-AutoConfig/Operational">*[System[EventID=8001]]</Select></Query></QueryList></Subscription>
-      <Enabled>true</Enabled>
-    </EventTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>SYSTEM</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <Enabled>true</Enabled>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>C:\Windows\System32\cmd.exe</Command>
-      <Arguments>/c "%USERPROFILE%\.nordvpn\scripts\on-wifi-connect.cmd"</Arguments>
-    </Exec>
-  </Actions>
-</Task>
-'@ | Out-File -FilePath "$env:TEMP\nord-wifi-connect.xml" -Encoding Unicode
-
-schtasks /create /tn "NordVPN-WiFi-Connect" /xml "$env:TEMP\nord-wifi-connect.xml" /f
-```
-
-### Task 3 — Ethernet-Disconnect
-
-Triggered when Ethernet disconnects.
-
-```
-schtasks /create /tn "NordVPN-Ethernet-Disconnect" /tr "cmd /c \"%USERPROFILE%\.nordvpn\scripts\on-network-disconnect.cmd\"" /sc onevent /ec Microsoft-Windows-NetworkProfile/Operational /mo "*[System[EventID=10001]]" /ru SYSTEM /rl HIGHEST /f
-```
-
-### Task 4 — WiFi-Disconnect
-
-Triggered when WiFi disconnects.
-
-```
-schtasks /create /tn "NordVPN-WiFi-Disconnect" /tr "cmd /c \"%USERPROFILE%\.nordvpn\scripts\on-wifi-disconnect.cmd\"" /sc onevent /ec Microsoft-Windows-WLAN-AutoConfig/Operational /mo "*[System[EventID=8003]]" /ru SYSTEM /rl HIGHEST /f
-```
-
-### Task 5 — Watchdog
-
-Runs every 5 minutes to recover from unexpected disconnects.
-
-```
-schtasks /create /tn "NordVPN-Watchdog" /tr "cmd /c \"%USERPROFILE%\.nordvpn\scripts\watchdog.cmd\"" /sc minute /mo 5 /ru SYSTEM /rl HIGHEST /f
-```
-
-### Verify all tasks
-
-```
-schtasks /query /tn "NordVPN-Ethernet-Connect" /v /fo list | findstr "TaskName\|Status\|Triggers\|Task To Run"
-schtasks /query /tn "NordVPN-WiFi-Connect" /v /fo list | findstr "TaskName\|Status\|Triggers\|Task To Run"
-schtasks /query /tn "NordVPN-Ethernet-Disconnect" /v /fo list | findstr "TaskName\|Status\|Triggers\|Task To Run"
-schtasks /query /tn "NordVPN-WiFi-Disconnect" /v /fo list | findstr "TaskName\|Status\|Triggers\|Task To Run"
-schtasks /query /tn "NordVPN-Watchdog" /v /fo list | findstr "TaskName\|Status\|Triggers\|Task To Run"
-```
-
-Every task should show `Status: Ready`.
-
----
-
-## 9 — Verify installation
-
-Open a **Command Prompt** (not PowerShell) and run:
-
-```
 nord monitor
-```
-
-Expected output:
-
-```
-Auto-Connect Monitor:
-  Ethernet: ACTIVE
-  WiFi-SSN: ACTIVE
-```
-
-Run the full health check:
-
-```
+nord status
 nord health
 ```
 
-Each check should show `[PASS]`. If any `[FAIL]` appears, fix the issue before proceeding.
+Then test the real state transitions:
 
----
+1. Plug in Ethernet and wait about 15 seconds; `nord status` should become `Connected` if the network is usable and credentials are valid.
+2. Disconnect Ethernet, connect to the exact target WiFi SSID, and wait about 15 seconds; `nord status` should remain or become `Connected`.
+3. Disconnect both target networks; the next disconnect event or watchdog evaluation should stop only automation-started managed OpenVPN processes while preserving manually started tunnels.
+4. Reconnect a target network; the watchdog should recover within five minutes even if an event is missed.
 
-## 10 — Test
+## 7 — Repair checks
 
-### Ethernet test
+Run the repository/static validation before committing code changes:
 
-1. Plug an Ethernet cable into the computer
-2. Wait 15 seconds
-3. Run:
-   ```
-   nord status
-   ```
-
-Expected output:
-
-```
-Connected (203.0.113.x)
+```bash
+python3 scripts/validate_static.py
 ```
 
-### WiFi test
+On Windows, inspect the actual installation with:
 
-1. Disconnect Ethernet
-2. Connect to WiFi **SSN**
-3. Wait 15 seconds
-4. Run:
-   ```
-   nord status
-   ```
-
-Expected output:
-
-```
-Connected (203.0.113.x)
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.nordvpn\scripts\Fix-Permissions.ps1"
 ```
 
-### Disconnect test
+Attempt repairs with:
 
-1. Run:
-   ```
-   nord disconnect
-   ```
-2. Verify:
-   ```
-   nord status
-   ```
-   Output: `Disconnected`
-3. Wait 5 minutes — the Watchdog should reconnect if Ethernet or SSN WiFi is still active.
-4. Check:
-   ```
-   nord status
-   ```
-   Output: `Connected (203.0.113.x)`
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.nordvpn\scripts\Fix-Permissions.ps1" -Fix
+```
 
----
+Static validation is not Windows runtime proof. The final proof is the physical plug/unplug and SSID connect/disconnect test on the target Windows machine.
 
-## 11 — Troubleshooting
+## 8 — Troubleshooting
 
-| Symptom | Cause | Fix |
+| Symptom | Likely cause | Fix |
 |---|---|---|
-| `OpenVPN not found. Install from...` | OpenVPN is not installed or not in the default location | Install from https://openvpn.net/community-downloads/ and reboot |
-| `Missing ...auth.txt` | Auth file does not exist | Follow Step 3 to create it |
-| `No config for 'us'` | Config files not copied | Run Step 4, verify files exist in `%USERPROFILE%\.nordvpn\configs\` |
-| `Already running (PID xxxx)` | A connection is already active | Run `nord disconnect` and retry |
-| `AUTH_FAILED` | Bad credentials in auth.txt | Regenerate credentials at my.nordaccount.com > Services > NordVPN > Manual setup, then update `auth.txt` |
-| `[FAIL] IPv6 is enabled` | IPv6 not disabled on adapters | Run the command in Step 7 as Administrator |
-| `[FAIL] OpenVPN process is not running` | Not connected or connection dropped | Run `nord us -tcp` to connect, or wait for Watchdog |
-| `[FAIL] Internet is not reachable` | No internet connectivity | Check your physical connection |
-| No automatic connection after boot | Scheduled task is disabled or errored | Run `nord monitor enable`, check `schtasks /query /tn "NordVPN-Ethernet-Connect"` |
+| `OpenVPN not found` | OpenVPN missing or installed outside searched locations | Install the community OpenVPN package and reboot |
+| `Missing ...auth.txt` | credentials were not supplied | create `auth.txt` with service credentials on exactly two lines |
+| `Authentication failed` | wrong/expired service credentials | regenerate manual-setup credentials and update `auth.txt` |
+| `No config for 'us'` | `.ovpn` files not copied | rerun the installer or copy configs into `%USERPROFILE%\.nordvpn\configs` |
+| no automatic connection | task missing/disabled or event lane unavailable | run `Fix-Permissions.ps1 -Fix`; watchdog should still recover within five minutes |
+| VPN does not disconnect after target loss | another target fallback is still active, the connection was manually started, or disconnect event was missed | verify Ethernet/target SSID state and wait for the source-aware watchdog |
+| unrelated OpenVPN tunnel is still running | intentional ownership boundary | this automation only manages tunnels launched with its own `.nordvpn` config/auth/writepid boundary |
+| `[FAIL] IPv6 is enabled` | adapter binding re-enabled | rerun installer or disable `ms_tcpip6` as Administrator |
 
-### Log files
+## 9 — Logs
 
-Each script writes its own log for debugging:
+| Log | Contents |
+|---|---|
+| `%USERPROFILE%\.nordvpn\scripts\connect.log` | Ethernet-connect trigger evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\wifi-connect.log` | WiFi-connect trigger evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\disconnect.log` | Ethernet-disconnect trigger evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\wifi-disconnect.log` | WiFi-disconnect trigger evaluations |
+| `%USERPROFILE%\.nordvpn\scripts\watchdog.log` | watchdog evaluations |
+| `%USERPROFILE%\.nordvpn\<country>-tcp.log` | OpenVPN connection output |
 
+Inspect recent entries with:
+
+```powershell
+Get-Content "$env:USERPROFILE\.nordvpn\scripts\watchdog.log" -Tail 20
+Get-Content "$env:USERPROFILE\.nordvpn\us-tcp.log" -Tail 20
 ```
-%USERPROFILE%\.nordvpn\scripts\connect.log
-%USERPROFILE%\.nordvpn\scripts\disconnect.log
-%USERPROFILE%\.nordvpn\scripts\wifi-connect.log
-%USERPROFILE%\.nordvpn\scripts\wifi-disconnect.log
-%USERPROFILE%\.nordvpn\scripts\watchdog.log
-%USERPROFILE%\.nordvpn\us-tcp.log
-```
-
-Check the most recent entries:
-
-```
-Get-Content "$env:USERPROFILE\.nordvpn\scripts\connect.log" -Tail 10
-Get-Content "$env:USERPROFILE\.nordvpn\us-tcp.log" -Tail 10
-```
-
-### Manual connection
-
-To bypass the auto-connect system and connect directly:
-
-```
-nord us -tcp
-```
-
-### Enable / disable the monitor
-
-```
-nord monitor enable
-nord monitor disable
-```
-
-Disable temporarily stops all auto-connect tasks from running without deleting them.

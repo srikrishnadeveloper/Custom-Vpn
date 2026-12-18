@@ -1,39 +1,59 @@
 # NordVPN Auto-Connect — Quick Start
 
-## Already Installed
+## Already installed
+
 ```powershell
-nord status          # Check if connected
-nord health          # Run full diagnostics
-nord disconnect      # Turn off VPN
-nord us -tcp         # Connect to US via TCP
+nord status          # managed VPN status
+nord health          # diagnostics
+nord us -tcp         # connect using TCP
+nord disconnect      # disconnect only this automation's managed OpenVPN process
+nord reconnect       # reconnect to the last selected server
+nord monitor         # inspect the five scheduled tasks
 ```
 
-## If This Is a Fresh Machine
-1. Install OpenVPN (openvpn.net/community-downloads)
-2. Copy `scripts\*` to `%USERPROFILE%\.nordvpn\scripts\`
-3. Copy `scripts\nord.ps1` to `%USERPROFILE%\.nordvpn\nord.ps1`
-4. Copy `*.ovpn` to `%USERPROFILE%\.nordvpn\configs\`
-5. Edit `%USERPROFILE%\.nordvpn\auth.txt` with NordVPN service credentials
-6. Copy `scripts\nord.cmd` to `C:\Windows\nord.cmd` (admin)
-7. **Disable IPv6**: Run `Disable-IPv6.ps1` (included)
-8. **Register tasks**: Run `Register-Tasks.ps1` (included)
-9. Test: Plug in Ethernet → wait 15s → `nord status` → "Connected"
+## Fresh machine
 
-## Files You Must Edit
-- `auth.txt` — Your NordVPN service username/password
-- `on-wifi-connect.cmd` line 4 — Change `SSN` to your college WiFi name
-- `on-wifi-disconnect.cmd` line 4 — Same SSID
+Use the installer rather than copying individual scripts:
 
-## Key Shortcuts
-| What | Command |
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Then verify:
+
+```powershell
+nord list
+nord monitor
+nord health
+```
+
+See [SETUP.md](SETUP.md) for exact install behavior, credential requirements, trigger architecture, and physical plug/unplug verification.
+
+## Files you may need to edit
+
+| File | Purpose |
 |---|---|
-| Full health check | `nord health` |
-| Auto-connect on/off | `nord monitor enable/disable` |
-| Reconnect with new IP | `nord reconnect` |
-| View logs | `type %USERPROFILE%\.nordvpn\scripts\*.log` |
+| `%USERPROFILE%\.nordvpn\auth.txt` | NordVPN manual-setup service username on line 1, service password on line 2 |
+| `%USERPROFILE%\.nordvpn\target-ssid.txt` | exact target WiFi SSID on the first non-empty line |
 
-## If Something Breaks
-1. `nord health` — tells you exactly which check failed
-2. Check logs in `%USERPROFILE%\.nordvpn\scripts\`
-3. `nord monitor disable; nord monitor enable` — re-registers all tasks
-4. Check OpenVPN is installed at `C:\Program Files\OpenVPN\bin\openvpn.exe`
+Do not edit the `.cmd` trigger wrappers to change the SSID. They intentionally delegate to `target-network.ps1`, which reads `target-ssid.txt`.
+
+## Useful commands
+
+| Need | Command |
+|---|---|
+| Full diagnostics | `nord health` |
+| Enable all auto-connect tasks | `nord monitor enable` |
+| Disable all auto-connect tasks | `nord monitor disable` |
+| Reconnect with a new IP | `nord reconnect` |
+| Inspect logs | `Get-Content "$env:USERPROFILE\.nordvpn\scripts\watchdog.log" -Tail 20` |
+| Repair installation/tasks | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Fix-Permissions.ps1 -Fix` |
+
+## If something breaks
+
+1. Run `nord health`.
+2. Run `nord monitor` and confirm all five tasks are ready.
+3. Check `%USERPROFILE%\.nordvpn\scripts\*.log` for the most recent trigger evaluation.
+4. Confirm `target-ssid.txt` exactly matches the active SSID, including capitalization and spaces.
+5. Confirm no unrelated OpenVPN tunnel is being mistaken for the managed tunnel — status intentionally reports only this automation's managed process.
+6. Use [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for symptom-specific fixes.

@@ -1,3 +1,5 @@
+> **Historical transcript:** this is a reconstruction of an earlier build conversation. Commands, paths, server names, trigger filters, and process behavior below may be superseded. Do not use it as setup guidance; use `SETUP.md` and `ARCHITECTURE.md`.
+
 # Session Transcript
 
 > Complete reconstruction of the conversation between User and AI assistant (opencode).

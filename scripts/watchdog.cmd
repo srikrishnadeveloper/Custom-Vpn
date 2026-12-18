@@ -1,10 +1,8 @@
 @echo off
 setlocal
 set LOG=%USERPROFILE%\.nordvpn\scripts\watchdog.log
-set TARGET_SSID=SSN
+if not exist "%USERPROFILE%\.nordvpn\scripts\" mkdir "%USERPROFILE%\.nordvpn\scripts\" >nul 2>&1
+if exist "%LOG%" for %%I in ("%LOG%") do if %%~zI GTR 1048576 move /y "%LOG%" "%LOG%.1" >nul 2>&1
+echo [%DATE% %TIME%] Watchdog tick >> "%LOG%" 2>&1
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$e=(Get-NetAdapter -Name 'Ethernet*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Up') -ne $null;" ^
-  "$w=(netsh wlan show interfaces 2>$null | findstr /C:\"SSID\" | findstr /V /C:\"BSSID\") -match '%TARGET_SSID%';" ^
-  "$v=(Get-Process -Name 'openvpn' -ErrorAction SilentlyContinue) -ne $null;" ^
-  "if (($e -or $w) -and -not $v) { & '%USERPROFILE%\.nordvpn\nord.ps1' us -tcp }" >> "%LOG%" 2>&1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\.nordvpn\scripts\target-network.ps1" -Mode watchdog >> "%LOG%" 2>&1

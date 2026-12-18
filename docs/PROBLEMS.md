@@ -1,3 +1,5 @@
+> **Historical note (superseded design):** this file records problems and fixes from earlier iterations. Its NetworkProfile `Type` media-type filtering is no longer the current design: `Type` is a profile classification field, not reliable Ethernet/WiFi truth. Read `ARCHITECTURE.md` for the current Wired/WLAN fast-lane + NetworkProfile fallback + centralized evaluator model.
+
 # Problems & Solutions
 
 ## 1. Initial Task Triggers Used Wrong Filter

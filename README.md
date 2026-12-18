@@ -1,328 +1,183 @@
-# NordVPN Auto-Connect: Zero-cost VPN for College Networks
+# NordVPN Auto-Connect for College Networks
 
-Lightweight event-driven Windows system that auto-connects NordVPN when college Ethernet or WiFi network "SSN" is detected. Zero idle memory, DNS/IPv6 leak protection, no persistent processes.
+Event-driven Windows automation that connects NordVPN when trusted college Ethernet or the configured target WiFi SSID is active, then cleans up automation-started tunnels when that network is gone. It uses Task Scheduler events instead of a resident tray agent, and it is careful not to kill unrelated OpenVPN processes.
 
----
+## Why this exists
 
-## The Problem
+The NordVPN desktop app is always resident and requires manual connect/disconnect decisions. This project instead wakes only on network/logon/recovery events, verifies live state, and exits. There is no project-owned background process when no VPN is needed.
 
-College networks block gaming, streaming, and many websites. Running NordVPN's desktop app full-time wastes ~400MB RAM, fights with captive portals, and its kill switch sometimes leaks DNS. The official app also runs as a heavy Electron-based tray process that you have to manually connect/disconnect every time you plug in or switch networks.
+## Architecture
 
-## The Solution
+Network events are wake-up signals, not proof of network state. Wired-AutoConfig and WLAN-AutoConfig provide media-specific fast lanes, NetworkProfile `10000`/`10001` provides broad connect/disconnect fallback coverage, and `target-network.ps1` evaluates the actual adapter/SSID/managed-process state before every action. NetworkProfile `Type` is deliberately not used as an Ethernet-versus-WiFi filter because it is a profile classification field, not reliable physical-media truth.
 
-An event-driven, zero-runtime-cost system:
+```text
+Wired 15501 / NetworkProfile 10000 / boot-logon-unlock
+  -> on-network-connect.cmd
+  -> target-network.ps1 -Mode connect-ethernet
+  -> connect only when physical Ethernet is up and managed VPN is down
 
-- **No persistent process** — 0MB RAM when not on a college network
-- **~14MB RAM** only when the OpenVPN process is active
-- **Triggers via Windows Task Scheduler** on real network events (`Microsoft-Windows-NetworkProfile/Operational`, `Microsoft-Windows-WLAN-AutoConfig/Operational`)
-- **Graceful cleanup** — disconnects VPN on unplug, leaves it connected on sleep/lock
-- **5-minute watchdog** as a safety net for missed events
-- **Lock file mechanism** — prevents concurrent OpenVPN instances across triggers
+WLAN 8001 / NetworkProfile 10000 / boot-logon-unlock
+  -> on-wifi-connect.cmd
+  -> target-network.ps1 -Mode connect-wifi
+  -> connect only when the exact target SSID is active and managed VPN is down
 
-## Architecture Overview
+Wired 15500 / NetworkProfile 10001
+  -> target-network.ps1 -Mode disconnect-ethernet
 
-```
-┌──────────────────────────────────────────────────────┐
-│                    Windows Task Scheduler              │
-│                                                       │
-│  Event-Triggers                                       │
-│  ┌────────────────┐  ┌──────────────────────────┐    │
-│  │ Ethernet Plug   │  │ WiFi "SSN" connects      │    │
-│  │ (Event ID 100)  │  │ (Event ID 11005)         │    │
-│  └───────┬────────┘  └──────────┬───────────────┘    │
-│          │                      │                      │
-│  ┌───────▼────────┐  ┌──────────▼───────────────┐    │
-│  │ on-network-    │  │ on-wifi-connect.cmd       │    │
-│  │ connect.cmd    │  │ (checks SSID == "SSN")    │    │
-│  └───────┬────────┘  └──────────┬───────────────┘    │
-│          │                      │                      │
-│  ┌───────▼──────────────────────▼───────────────┐    │
-│  │           nord.ps1 us -tcp                    │    │
-│  │  (acquires lock, spawns openvpn.exe,         │    │
-│  │   waits for "Initialization Sequence")       │    │
-│  └───────────────────────────────────────────────┘    │
-│                                                       │
-│  ┌────────────────┐  ┌──────────────────────────┐    │
-│  │ Ethernet Unplug │  │ WiFi "SSN" disconnects   │    │
-│  │ (Event ID 101)  │  │ (Event ID 11006)         │    │
-│  └───────┬────────┘  └──────────┬───────────────┘    │
-│          │                      │                      │
-│  ┌───────▼────────┐  ┌──────────▼───────────────┐    │
-│  │ on-network-    │  │ on-wifi-disconnect.cmd    │    │
-│  │ disconnect.cmd │  │ (disconnects only if no   │    │
-│  └───────┬────────┘  │  Ethernet/WiFi fallback)  │    │
-│          │           └──────────┬───────────────┘    │
-│          │                      │                      │
-│  ┌───────▼──────────────────────▼───────────────┐    │
-│  │           nord.ps1 disconnect                 │    │
-│  │  (kills all openvpn.exe processes)            │    │
-│  └───────────────────────────────────────────────┘    │
-│                                                       │
-│  Watchdog (Time Trigger, every 5 min)                 │
-│  ┌───────────────────────────────────────────────┐    │
-│  │ watchdog.cmd                                   │    │
-│  │ "If on Ethernet/SSN and VPN not running,       │    │
-│  │  connect. Otherwise do nothing."               │    │
-│  └───────────────────────────────────────────────┘    │
-└──────────────────────────────────────────────────────┘
+WLAN 8003 / NetworkProfile 10001
+  -> target-network.ps1 -Mode disconnect-wifi
+
+every 5 minutes
+  -> target-network.ps1 -Mode watchdog
 ```
 
-### Scheduled Tasks
+Disconnect logic is source-aware:
 
-| Task Name | Trigger | Action |
+- if target WiFi or Ethernet fallback remains active, the VPN is preserved;
+- if no target network remains and the tunnel was recorded as `automation`, it is disconnected;
+- manual or unknown-source tunnels are preserved off-target so intentional manual VPN use is not destroyed;
+- unrelated OpenVPN processes are never treated as proof of this automation's tunnel.
+
+### Scheduled tasks
+
+| Task | Triggers | Purpose |
 |---|---|---|
-| `NordVPN-Ethernet-Connect` | Event ID 100 (profile connected) | `on-network-connect.cmd` → `nord.ps1 us -tcp` |
-| `NordVPN-Ethernet-Disconnect` | Event ID 101 (profile disconnected) | `on-network-disconnect.cmd` → `nord.ps1 disconnect` |
-| `NordVPN-WiFi-Connect` | Event ID 11005 (SSID "SSN" connected) | `on-wifi-connect.cmd` → `nord.ps1 us -tcp` |
-| `NordVPN-WiFi-Disconnect` | Event ID 11006 (SSID "SSN" disconnected) | `on-wifi-disconnect.cmd` → `nord.ps1 disconnect` |
-| `NordVPN-Watchdog` | Every 5 minutes | `watchdog.cmd` — connects if needed |
+| `NordVPN-Ethernet-Connect` | Wired `15501`, NetworkProfile `10000`, boot, logon, unlock | recover/connect on trusted Ethernet |
+| `NordVPN-WiFi-Connect` | WLAN `8001`, NetworkProfile `10000`, boot, logon, unlock | recover/connect on exact target SSID |
+| `NordVPN-Ethernet-Disconnect` | Wired `15500`, NetworkProfile `10001` | evaluate Ethernet loss |
+| `NordVPN-WiFi-Disconnect` | WLAN `8003`, NetworkProfile `10001` | evaluate WiFi loss |
+| `NordVPN-Watchdog` | every 5 minutes | final missed-event recovery lane |
 
-### OpenVPN Configs
+Tasks run as the configured interactive user with `HighestAvailable`. This is deliberate: this implementation launches `openvpn.exe` directly, and direct OpenVPN route/TAP/DNS mutation requires elevated privileges on Windows. The installer therefore requires an administrator-capable account; it does not claim unprivileged Interactive Service operation. The application-level lock remains necessary because Task Scheduler `Parallel` does not serialize independent event tasks.
 
-40 config files (20 countries × UDP + TCP) stored in `%USERPROFILE%\.nordvpn\configs\`. Each config includes:
+## Managed OpenVPN ownership
 
-- `block-outside-dns` — prevents DNS leaks beyond the VPN tunnel
-- `auth-user-pass` — reads credentials from `auth.txt`
-- TLS authentication with static key
-- SHA512 auth, AES-256-CBC cipher
-- TCP fallback on port 1231-1234 (college networks often block UDP)
+OpenVPN supports multiple concurrent processes. `nord.ps1` therefore:
 
-### Leak Prevention
+- launches OpenVPN with `--writepid`;
+- records PID, process start time, and source (`manual` or `automation`) in `openvpn-process.json`;
+- inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary;
+- uses that managed-process boundary for status, health, event decisions, watchdog decisions, and disconnect.
 
-- **IPv6 disabled** on Ethernet and WiFi adapters via `Disable-NetAdapterBinding -ComponentID ms_tcpip6`
-- **block-outside-dns** directive in every `.ovpn` config — Windows DNS traffic is forced through the TAP adapter
-- **Route kill** via OpenVPN's default route push (all IPv4 traffic through tunnel)
-- **Connection validation** — nord.ps1 waits for `Initialization Sequence Completed` in the OpenVPN log before reporting success
+It never kills every `openvpn.exe` process by image name.
 
----
+## OpenVPN configs
 
-## Quick Start
+The repository bundles 40 current OpenVPN 2.6 configs: 20 countries × UDP/TCP, using canonical backend names such as `us.ovpn` and `us-tcp.ovpn`. Each config:
 
-### 1. Install OpenVPN Community Edition
+- uses TLS 1.2+ with `tls-crypt`;
+- pins a server certificate name with `verify-x509-name`;
+- reads credentials with `auth-user-pass`;
+- immediately follows that line with `block-outside-dns` to reduce Windows DNS leakage;
+- uses current NordVPN public server entries. Bundled TCP currently uses firewall-friendly TCP port 80.
 
-Download from [openvpn.net/community-downloads/](https://openvpn.net/community-downloads/). Use the default install path (`C:\Program Files\OpenVPN\`).
+NordVPN retires and replaces servers over time. Refresh the canonical set on Windows with:
 
-### 2. Save Your NordVPN Credentials
-
-Get your service credentials from [NordAccount](https://my.nordaccount.com) > Services > NordVPN > Manual setup.
-
-Create `%USERPROFILE%\.nordvpn\auth.txt`:
-
-```
-your_nordvpn_username
-your_nordvpn_password
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Download-Configs.ps1 -Force
 ```
 
-### 3. Enable Auto-Connect
+The downloader reads NordVPN's public archive, selects current OpenVPN 2.6 entries, inserts `block-outside-dns`, and writes exactly the filenames the backend expects.
+
+Countries: `au`, `br`, `ca`, `ch`, `de`, `es`, `fr`, `hk`, `in`, `it`, `jp`, `kr`, `nl`, `no`, `nz`, `se`, `sg`, `uk`, `us`, `za`.
+
+## Install
+
+Install OpenVPN Community Edition first: <https://openvpn.net/community-downloads/>. Then open PowerShell as Administrator in the repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The interactive installer prompts for NordVPN **service credentials** (manual-setup username/password, not necessarily the account email), writes the exact target SSID, copies the canonical scripts/configs, restricts `auth.txt` permissions, disables IPv6 on Ethernet/WiFi adapter bindings, registers all five tasks, installs `nord.cmd`, and exits nonzero when important steps fail.
+
+Non-interactive credentials are supported but visible to local process inspection while the installer runs:
+
+```powershell
+.\install.ps1 -NordUser "service-username" -NordPass "service-password" -WifiSSID "SSN"
+```
+
+Prefer the interactive prompt. Credentials are deliberately not forwarded through the elevation command line when the installer restarts itself as Administrator.
+
+## Use
 
 ```cmd
+nord status
+nord us -tcp
+nord us
+nord de -tcp
+nord list
+nord disconnect
+nord reconnect
+nord health
+nord monitor
 nord monitor enable
+nord monitor disable
 ```
 
-This enables all 4 event-triggered scheduled tasks. From now on, plugging in college Ethernet or connecting to WiFi "SSN" will automatically start NordVPN (US-TCP). Unplugging or leaving the network disconnects.
+`nord health` runs process, internet, DNS, IPv6, route, lock-file, and site-reachability checks and exits nonzero when checks fail. Run connect/disconnect/reconnect from an elevated terminal because this implementation controls OpenVPN directly; `status`, `list`, health diagnostics, and monitor inspection are read-only.
 
----
+## GUI utility
 
-## Usage
+`gui/nord-gui.ps1` is a compact WinForms operator utility, not a second backend. After installation, launch it with `%USERPROFILE%\.nordvpn\gui\nord-gui.bat`; during development it can also be launched from `gui\nord-gui.bat`. It provides:
 
-```cmd
-nord <command>
+- live structured backend status;
+- connect/disconnect/reconnect;
+- country and UDP/TCP selection;
+- monitor enable/disable with real scheduled-task state;
+- health-check output;
+- credential and target-SSID settings;
+- tray minimize.
+
+The GUI relaunches itself elevated in a real STA PowerShell process because direct OpenVPN route mutation and stopping an elevated managed tunnel require elevation. It uses the canonical `nord.ps1` and leaves backend logic in one place.
+
+## Repository validation
+
+Linux/macOS/Windows validation that does **not** require a real VPN connection:
+
+```bash
+python3 scripts/validate_static.py
 ```
 
-### Commands
+This parses the PowerShell sources, validates scheduler XML shape/event lanes/actions, checks documentation drift, verifies all 40 configs, runs a mocked 20-case target-state truth table, and runs a managed-process ownership harness. It is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof; final validation must happen on the target Windows machine.
 
-| Command | Description |
-|---|---|
-| `nord status` | Show connection state and public IP |
-| `nord us -tcp` | Connect to US server via TCP (recommended for college) |
-| `nord us` | Connect to US server via UDP |
-| `nord de` | Connect to Germany (replace with any country code) |
-| `nord list` | List all available configs |
-| `nord disconnect` | Kill all OpenVPN processes |
-| `nord health` | Run comprehensive diagnostics (6 checks) |
-| `nord reconnect` | Reconnect to the last-used server |
-| `nord monitor enable` | Enable all auto-connect scheduled tasks |
-| `nord monitor disable` | Disable all auto-connect scheduled tasks |
-| `nord monitor` | Show whether auto-connect is active |
+## Security boundaries and limitations
 
-### Country Configs
+- `auth.txt` is plaintext because OpenVPN `--auth-user-pass` requires it. The installer restricts it to the current user, SYSTEM, and Administrators, but it is not secret-manager-grade protection.
+- Any physical Ethernet connection is treated as trusted campus Ethernet in this product's explicit scope; Ethernet has no SSID equivalent. WiFi is trusted only by exact SSID equality.
+- Wired/WLAN fast-lane events depend on their Windows services/logs. NetworkProfile is the broad fallback, and the watchdog is the final recovery lane.
+- `krunker.io` and `chatgpt.com` can return HTTP 403 on shared VPN/datacenter IP ranges. That is a site-level block, not proof that the tunnel is broken.
+- Windows runtime verification is still required after installation: plug/unplug Ethernet, join/leave the target SSID, inspect logs, and verify unrelated OpenVPN processes remain untouched.
 
-20 countries available: `au`, `br`, `ca`, `ch`, `de`, `es`, `fr`, `hk`, `in`, `it`, `jp`, `kr`, `nl`, `no`, `nz`, `se`, `sg`, `uk`, `us`, `za`
+## File structure
 
-Append `-tcp` for TCP mode (e.g. `nord jp -tcp`). TCP is recommended on college networks where UDP is often rate-limited or blocked.
-
----
-
-## Key Features
-
-- **Auto-connect on Ethernet plug** — plug in dorm Ethernet, VPN starts within seconds
-- **Auto-connect on WiFi "SSN"** — join the college WiFi, VPN starts automatically
-- **Auto-disconnect on unplug** — unplug Ethernet or leave SSN range, VPN cleans up
-- **Survives reboot, sleep, lock** — triggered by real network events, not user session
-- **SSID-aware WiFi disconnect** — won't disconnect if you just switched to another WiFi; only disconnects when SSN is truly gone and no Ethernet fallback exists
-- **5-minute watchdog** — safety net if an event is missed (rare with Task Scheduler, but covered)
-- **Lock file prevents duplicates** — `~/.nordvpn/.nord.lock` with PID validation prevents race conditions between simultaneous triggers
-- **Connection validation** — waits up to 45 seconds for `Initialization Sequence Completed` before returning
-- **Auth failure detection** — reads log in real-time, detects `AUTH_FAILED` immediately
-- **Health check** — `nord health` runs 6 tests: process running, internet reachable, DNS via 103.86.96.100, IPv6 disabled, VPN routes present, lock file valid
-
----
-
-## Network Flow
-
-```
-┌──────────┐     ┌────────────┐     ┌─────────────┐     ┌──────────────┐
-│  College  │────▶│ Physical   │────▶│ OpenVPN TAP │────▶│ NordVPN      │
-│  Network  │     │ Adapter    │     │ Adapter      │     │ Server       │
-│  (SSN /   │     │ (Ethernet  │     │ (10.8.0.x)   │     │ (US TCP)     │
-│  Ethernet)│     │  or WiFi)  │     │              │     │              │
-└──────────┘     └────────────┘     └─────────────┘     └──────────────┘
-                       │                                      │
-                  IPv6 Disabled                          DNS: 103.86.96.100
-                  (ms_tcpip6 unbound)                    block-outside-dns
-
-    All traffic: Physical Adapter ──▶ TAP Adapter ──▶ NordVPN Server ──▶ Internet
-    DNS queries: TAP adapter only, never touch college DNS servers
-    Leaks: IPv6 disabled at adapter level + DNS forced via block-outside-dns
-```
-
----
-
-## Known Limitations
-
-- **krunker.io** — blocks all shared VPN datacenter IPs. Returns HTTP 403 regardless of server or protocol. This is a site-level block, not fixable with any VPN.
-- **chatgpt.com** — also blocks NordVPN IP ranges via datacenter IP detection. Returns HTTP 403.
-- These are not NordVPN issues or configuration issues — these websites actively block all known VPN/cloud provider IP ranges.
-
----
-
-## File Structure
-
-```
-Wi-Fi/
-├── README.md                          # This document
+```text
+Custom-Vpn/
+├── install.ps1
+├── state-proof.txt                  # historical proof snapshot, superseded by current validation
 ├── scripts/
-│   ├── nord.ps1                       # Core PowerShell script: connect, disconnect, status,
-│   │                                  # health check, reconnect, list, lock management
-│   ├── nord.cmd                       # CLI entry point (`nord <command>`), also handles
-│   │                                  # `nord monitor enable/disable/status`
-│   ├── on-network-connect.cmd         # Ethernet plug trigger — starts VPN if not running
-│   ├── on-network-disconnect.cmd      # Ethernet unplug trigger — disconnects VPN only if
-│   │                                  # no other network (WiFi/Ethernet) is active
-│   ├── on-wifi-connect.cmd            # WiFi connect trigger — checks SSID == "SSN",
-│   │                                  # starts VPN if match
-│   ├── on-wifi-disconnect.cmd         # WiFi disconnect trigger — disconnects from SSN,
-│   │                                  # checks Ethernet fallback before killing VPN
-│   ├── watchdog.cmd                   # 5-min safety net — connects if on SSN/Ethernet
-│   │                                  # but VPN is not running
-│   ├── us-tcp.ovpn                    # Sample config (US-TCP). All 40 configs deployed
-│   │                                  # to %USERPROFILE%\.nordvpn\configs\
-│   └── auth.txt                       # NordVPN service credentials (REPLACE WITH YOURS)
-└── docs/                              # Reserved for future documentation
-```
-
-### Deployed Runtime Structure (`%USERPROFILE%\.nordvpn\`)
-
-```
-~\.nordvpn\
-├── nord.ps1                           # Core script
-├── nord.cmd                           # CLI wrapper (add to PATH)
-├── auth.txt                           # Your NordVPN credentials
-├── configs\
-│   ├── us.ovpn, us-tcp.ovpn          # 40 country configs (20 × UDP + TCP)
-│   ├── de.ovpn, de-tcp.ovpn
-│   └── ... (20 countries)
-├── scripts\
-│   ├── connect.log                    # Ethernet connect trigger log
-│   ├── disconnect.log                 # Ethernet disconnect trigger log
-│   ├── wifi-connect.log               # WiFi connect trigger log
-│   ├── wifi-disconnect.log            # WiFi disconnect trigger log
-│   └── watchdog.log                   # Watchdog trigger log
-├── .nord.lock                         # PID lock file (prevents concurrent VPN spawns)
-└── .nord.last                         # Last-connected server (used by `nord reconnect`)
-```
-
-### Scheduled Task Registration
-
-The scheduled tasks are registered manually (or via a setup script) pointing to `%USERPROFILE%\.nordvpn\scripts\*.cmd`. Each task runs as the current user, triggered only when the user is logged in, with highest privileges.
-
----
-
-## Zero-Cost Guarantee
-
-| Scenario | RAM Used | Processes |
-|---|---|---|
-| Not on college network | 0 MB | 0 |
-| On SSN/Ethernet, connected | ~14 MB | 1 (`openvpn.exe`) |
-| NordVPN desktop app equivalent | ~400 MB | ~5 (Electron, tray, service, etc.) |
-## GUI Application
-
-A lightweight PowerShell WinForms GUI (`gui/nord-gui.ps1`) provides one-click management:
-
-```
-Launch:  gui\nord-gui.bat     (double-click)
-Manual:  powershell -File gui\nord-gui.ps1
-```
-
-Features:
-- Connect/Disconnect/Reconnect with one click
-- Server and protocol selection
-- Auto-connect monitor toggle
-- Full health check with results dialog
-- Settings for credentials and WiFi SSID
-- Live status updates every 30 seconds
-- System tray minimize (background operation)
-- Dark theme, ~550x500px, no dependencies
-
-## Installation
-
-### Quick Install (recommended)
-```powershell
-# Run as Administrator
-.\install.ps1 -NordUser "YOUR_USERNAME" -NordPass "YOUR_PASSWORD" -WifiSSID "CollegeWiFi"
-```
-
-### Interactive Install
-```powershell
-.\install.ps1
-```
-
-The installer will:
-1. Check OpenVPN installation
-2. Copy all files to %USERPROFILE%\.nordvpn\
-3. Set up credentials and WiFi SSID
-4. Disable IPv6 on network adapters
-5. Register all 5 scheduled tasks
-6. Install CLI wrapper (nord command from CMD)
-7. Run health verification
-
-### Manual Install
-See [docs/SETUP.md](docs/SETUP.md) for step-by-step manual setup.
-
-## File Structure
-```
-C:\Users\srik2\Desktop\Projects\Wi-Fi\
-├── README.md                   # This file
-├── state-proof.txt             # Live system state export
-├── install.ps1                 # One-command installer
-├── .gitignore                  # Git ignore rules
-├── .github/workflows/test.yml  # CI validation
-├── docs/                       # Documentation (8 files)
-├── scripts/                    # Core system scripts
-│   ├── nord.ps1                # Main management script
-│   ├── nord.cmd                # CLI wrapper
-│   ├── on-network-connect.cmd  # Ethernet connect trigger
+│   ├── nord.ps1                     # canonical backend
+│   ├── nord.cmd                     # CLI/monitor wrapper
+│   ├── target-network.ps1           # central network-state evaluator
+│   ├── Register-Tasks.ps1           # truthful Task Scheduler registration
+│   ├── Fix-Permissions.ps1          # diagnostics/repair checks
+│   ├── Download-Configs.ps1         # canonical config refresh
+│   ├── Disable-IPv6.ps1             # adapter binding helper
+│   ├── validate_static.py           # executable repository validation
+│   ├── test_target_network.ps1      # 20-case mocked target-state harness
+│   ├── test_nord_ownership.ps1      # managed-process ownership harness
+│   ├── on-network-connect.cmd       # thin trigger wrappers
 │   ├── on-network-disconnect.cmd
-│   ├── on-wifi-connect.cmd     # WiFi connect trigger (SSN)
+│   ├── on-wifi-connect.cmd
 │   ├── on-wifi-disconnect.cmd
-│   ├── watchdog.cmd            # 5-min health check
-│   ├── Register-Tasks.ps1      # Task registration
-│   ├── Disable-IPv6.ps1        # IPv6 disable
-│   ├── Download-Configs.ps1    # Config downloader
-│   └── Fix-Permissions.ps1     # Diagnostics + repair
-├── gui/                        # GUI application
-│   ├── nord-gui.ps1            # WinForms GUI
-│   ├── nord-gui.bat            # Launcher
-│   ├── nord-backend.ps1        # JSON backend
-│   └── nord-version.ps1        # Version check
+│   ├── watchdog.cmd
+│   └── *.ovpn                       # 40 canonical OpenVPN 2.6 configs
+├── gui/
+│   ├── nord-gui.ps1                 # compact operator utility
+│   ├── nord-gui.bat                 # launcher
+│   ├── nord-backend.ps1             # compatibility wrapper to canonical backend
+│   └── nord-version.ps1
+└── docs/
 ```
+
+See [docs/SETUP.md](docs/SETUP.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/COMMANDS.md](docs/COMMANDS.md), and [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) for operator details.

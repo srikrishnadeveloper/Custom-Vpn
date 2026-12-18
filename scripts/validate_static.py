@@ -27,8 +27,11 @@ def read(rel):
 def check(name, condition, detail=""):
     if condition:
         passes.append(name)
+        print(f"[PASS] {name}", flush=True)
     else:
-        failures.append(f"{name}: {detail}" if detail else name)
+        failure = f"{name}: {detail}" if detail else name
+        failures.append(failure)
+        print(f"[FAIL] {failure}", flush=True)
 
 
 def contains(rel, needle):
@@ -385,11 +388,7 @@ Write-Output "PowerShell parser validation passed"
         )
 
     print(f"Static validation: {len(passes)} passed, {len(failures)} failed")
-    for name in passes:
-        print(f"[PASS] {name}")
-    for name in failures:
-        print(f"[FAIL] {name}")
-    print("\nBoundary: this validates repository logic, PowerShell syntax, and mocked decision/ownership behavior only; it is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof.")
+    print("Boundary: this validates repository logic, PowerShell syntax, and mocked decision/ownership behavior only; it is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof.")
     return 1 if failures else 0
 
 

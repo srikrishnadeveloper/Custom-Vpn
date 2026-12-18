@@ -48,10 +48,15 @@ function New-FakeOpenVpn {
     param([int]$Seconds = 30)
     $exe = Join-Path $binDir 'openvpn'
     if (-not (Test-Path -LiteralPath $exe)) {
-        Copy-Item -LiteralPath '/bin/sleep' -Destination $exe
+        $pythonCommand = Get-Command python3 -ErrorAction Stop
+        Copy-Item -LiteralPath $pythonCommand.Source -Destination $exe
         chmod +x $exe
     }
-    return Start-Process -FilePath $exe -ArgumentList "$Seconds" -PassThru
+    $sleeperScript = Join-Path $testRoot 'sleeper.py'
+    if (-not (Test-Path -LiteralPath $sleeperScript)) {
+        'import sys,time; time.sleep(float(sys.argv[1]))' | Set-Content -LiteralPath $sleeperScript -Encoding ascii
+    }
+    return Start-Process -FilePath $exe -ArgumentList @($sleeperScript, "$Seconds") -PassThru
 }
 
 function Save-TestManagedState {

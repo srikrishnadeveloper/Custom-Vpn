@@ -75,9 +75,20 @@ function Apply-StatusResult {
             $indicator.BackColor = [System.Drawing.Color]::FromArgb(46,125,50)
         }
         else {
-            $statusLabel.Text = "Disconnected"
-            $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(198,40,40)
-            $indicator.BackColor = [System.Drawing.Color]::FromArgb(198,40,40)
+            $tunnelState = if ($state.PSObject.Properties['tunnelState']) { [string]$state.tunnelState } else { 'down' }
+            if ($state.processRunning -and $tunnelState -eq 'starting') {
+                $statusLabel.Text = "Connecting"
+                $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(230,126,34)
+                $indicator.BackColor = [System.Drawing.Color]::FromArgb(230,126,34)
+            } elseif ($state.processRunning -and $tunnelState -eq 'degraded') {
+                $statusLabel.Text = "Degraded"
+                $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(198,40,40)
+                $indicator.BackColor = [System.Drawing.Color]::FromArgb(198,40,40)
+            } else {
+                $statusLabel.Text = "Disconnected"
+                $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(198,40,40)
+                $indicator.BackColor = [System.Drawing.Color]::FromArgb(198,40,40)
+            }
         }
         $d = (Get-Date) - $lastCheck
         if($d.TotalMinutes -lt 1){$statusBar.Text="Last check: just now"}else{$statusBar.Text="Last check: $([math]::Floor($d.TotalMinutes)) min ago"}

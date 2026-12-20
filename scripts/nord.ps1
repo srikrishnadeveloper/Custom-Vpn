@@ -202,6 +202,79 @@ function Get-ManagedOpenVpnProcesses {
     return $managed
 }
 
+function Get-VpnTunnelAdapters {
+    try {
+        return @(Get-NetAdapter -ErrorAction Stop | Where-Object {
+            $_.Status -eq "Up" -and
+            ($_.InterfaceDescription -match 'TAP|OpenVPN|WireGuard' -or $_.Name -match 'TAP|Nord')
+        })
+    } catch {
+        return @()
+    }
+}
+
+function Test-ManagedTunnelRoutes {
+    $vpnAdapters = @(Get-VpnTunnelAdapters)
+    if ($vpnAdapters.Count -eq 0) { return $false }
+
+    try {
+        foreach ($tapAdapter in $vpnAdapters) {
+            $route1 = Get-NetRoute -DestinationPrefix "0.0.0.0/1" -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -eq $tapAdapter.ifIndex }
+            $route2 = Get-NetRoute -DestinationPrefix "128.0.0.0/1" -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -eq $tapAdapter.ifIndex }
+            if ($route1 -and $route2) { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+function Get-ManagedProcessStartTime {
+    param($ManagedProcess)
+
+    try {
+        $startProperty = $ManagedProcess.PSObject.Properties['StartTime']
+        if ($startProperty -and $startProperty.Value) {
+            return [DateTime]$startProperty.Value
+        }
+    } catch {}
+
+    try {
+        return [System.Diagnostics.Process]::GetProcessById([int]$ManagedProcess.ProcessId).StartTime
+    } catch {}
+
+    try {
+        $state = Get-ManagedProcessState
+        if ($state -and [int]$state.pid -eq [int]$ManagedProcess.ProcessId) {
+            return [DateTimeOffset]::Parse($state.start_time).LocalDateTime
+        }
+    } catch {}
+
+    return $null
+}
+
+function Get-ManagedTunnelState {
+    param($ManagedProcesses)
+
+    $managed = @($ManagedProcesses)
+    if ($managed.Count -eq 0) { return 'down' }
+    if (Test-ManagedTunnelRoutes) { return 'ready' }
+
+    $youngestAgeSeconds = $null
+    foreach ($managedProcess in $managed) {
+        $startTime = Get-ManagedProcessStartTime -ManagedProcess $managedProcess
+        if ($startTime) {
+            $ageSeconds = ((Get-Date) - $startTime).TotalSeconds
+            if ($null -eq $youngestAgeSeconds -or $ageSeconds -lt $youngestAgeSeconds) {
+                $youngestAgeSeconds = $ageSeconds
+            }
+        }
+    }
+
+    # Normal connect waits up to 45 seconds. Give a young process enough time to
+    # receive pushed routes before automation treats it as failed and restarts it.
+    if ($null -ne $youngestAgeSeconds -and $youngestAgeSeconds -lt 75) { return 'starting' }
+    return 'degraded'
+}
+
 function Disconnect-VPN {
     $managed = @(Get-ManagedOpenVpnProcesses)
     foreach ($managedProcess in $managed) {
@@ -225,20 +298,36 @@ function Disconnect-VPN {
 
 function Status-VPN {
     $proc = @(Get-ManagedOpenVpnProcesses)
-    if ($proc.Count -gt 0) {
-        $ip = Get-IP
-        if ($JSON) {
-            $state = Get-ManagedProcessState
-            $source = if ($state -and $state.source) { [string]$state.source } else { 'unknown' }
-            $result = @{ connected = $true; ip = if ($ip) { $ip } else { $null }; source = $source }
-            Write-Output ($result | ConvertTo-Json -Compress)
-        } else {
+    $processRunning = ($proc.Count -gt 0)
+    $state = Get-ManagedProcessState
+    $source = if ($processRunning) { if ($state -and $state.source) { [string]$state.source } else { 'unknown' } } else { $null }
+    $tunnelState = if ($processRunning) { Get-ManagedTunnelState -ManagedProcesses $proc } else { 'down' }
+    $connected = ($tunnelState -eq 'ready')
+
+    # Do not generate an external lookup when route evidence already says the
+    # tunnel is not protecting traffic; the diagnostic itself must not add
+    # direct-network exposure during a degraded state.
+    $ip = if ($connected) { Get-IP } else { $null }
+
+    if ($JSON) {
+        $result = @{
+            connected = $connected
+            processRunning = $processRunning
+            tunnelState = $tunnelState
+            ip = if ($ip) { $ip } else { $null }
+            source = $source
+        }
+        Write-Output ($result | ConvertTo-Json -Compress)
+        return
+    }
+
+    if (-not $processRunning) { Write-Output "Disconnected"; return }
+    switch ($tunnelState) {
+        'ready' {
             if ($ip) { Write-Output "Connected ($ip)" } else { Write-Output "Connected" }
         }
-    } else {
-        if ($JSON) {
-            Write-Output (@{ connected = $false; ip = $null; source = $null } | ConvertTo-Json -Compress)
-        } else { Write-Output "Disconnected" }
+        'starting' { Write-Output "Connecting (managed process started; VPN routes are not ready yet)" }
+        default { Write-Output "Degraded (managed process is running without VPN route evidence)" }
     }
 }
 
@@ -271,12 +360,7 @@ function Health-Check {
 
     $vpnAdapters = @()
     if ($managedVpnRunning) {
-        try {
-            $vpnAdapters = @(Get-NetAdapter -ErrorAction Stop | Where-Object {
-                $_.Status -eq "Up" -and
-                ($_.InterfaceDescription -match 'TAP|OpenVPN|WireGuard' -or $_.Name -match 'TAP|Nord')
-            })
-        } catch {}
+        $vpnAdapters = @(Get-VpnTunnelAdapters)
     }
 
     $internetOk = $false
@@ -345,14 +429,7 @@ function Health-Check {
     if (-not $managedVpnRunning) {
         if ($JSON) { $checks += @{ name = "Routes"; status = "skip" } } else { Write-Output "[SKIP] route check requires a running managed tunnel" }
     } else {
-        $routesOk = $false
-        try {
-            foreach ($tapAdapter in $vpnAdapters) {
-                $route1 = Get-NetRoute -DestinationPrefix "0.0.0.0/1" -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -eq $tapAdapter.ifIndex }
-                $route2 = Get-NetRoute -DestinationPrefix "128.0.0.0/1" -ErrorAction SilentlyContinue | Where-Object { $_.InterfaceIndex -eq $tapAdapter.ifIndex }
-                if ($route1 -and $route2) { $routesOk = $true; break }
-            }
-        } catch {}
+        $routesOk = Test-ManagedTunnelRoutes
         if ($routesOk) { if ($JSON) { $checks += @{ name = "Routes"; status = "pass" } } else { Write-Output "[PASS] VPN routes 0.0.0.0/1 and 128.0.0.0/1 present via the OpenVPN adapter" }; $passCount++ }
         else { if ($JSON) { $checks += @{ name = "Routes"; status = "fail" } } else { Write-Output "[FAIL] VPN routes not found in routing table" }; $failCount++ }
     }

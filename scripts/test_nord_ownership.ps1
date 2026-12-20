@@ -29,6 +29,11 @@ $wanted = @(
     'Test-SavedManagedProcess',
     'Test-CommandLineOwnership',
     'Get-ManagedOpenVpnProcesses',
+    'Get-VpnTunnelAdapters',
+    'Test-ManagedTunnelRoutes',
+    'Get-ManagedProcessStartTime',
+    'Get-ManagedTunnelState',
+    'Status-VPN',
     'Disconnect-VPN',
     'Clear-ManagedProcessState'
 )
@@ -138,6 +143,56 @@ try {
     Add-Result 'disconnect kills the managed process' $managedExited
     Add-Result 'disconnect leaves unrelated OpenVPN process running' $unrelatedAlive
     Add-Result 'ownership state is cleared after managed disconnect' (-not (Test-Path -LiteralPath $managedProcessFile) -and -not (Test-Path -LiteralPath $pidFile))
+
+    $script:mockRoutesReady = $false
+    function global:Get-NetAdapter {
+        [pscustomobject]@{
+            Status = 'Up'
+            InterfaceDescription = 'TAP-Windows Adapter'
+            Name = 'TAP-Nord'
+            ifIndex = 7
+        }
+    }
+    function global:Get-NetRoute {
+        param([string]$DestinationPrefix)
+        if ($script:mockRoutesReady) {
+            [pscustomobject]@{ DestinationPrefix = $DestinationPrefix; InterfaceIndex = 7 }
+        }
+    }
+
+    $youngCandidate = [pscustomobject]@{ ProcessId = 999101; CommandLine = ''; StartTime = (Get-Date).AddSeconds(-5) }
+    $oldCandidate = [pscustomobject]@{ ProcessId = 999102; CommandLine = ''; StartTime = (Get-Date).AddHours(-2) }
+    Add-Result 'routeless young managed process is starting rather than degraded' ((Get-ManagedTunnelState -ManagedProcesses @($youngCandidate)) -eq 'starting')
+    Add-Result 'routeless old managed process is degraded' ((Get-ManagedTunnelState -ManagedProcesses @($oldCandidate)) -eq 'degraded')
+    $script:mockRoutesReady = $true
+    Add-Result 'complementary VPN routes make managed process ready' ((Get-ManagedTunnelState -ManagedProcesses @($oldCandidate)) -eq 'ready')
+
+    $script:externalIpLookups = 0
+    function global:Get-IP {
+        $script:externalIpLookups++
+        return '203.0.113.10'
+    }
+    $script:JSON = $true
+    $script:mockRoutesReady = $false
+    $degradedOwnedCandidate = [pscustomobject]@{ ProcessId = $unrelatedProc.Id; CommandLine = $fullCommandLine; StartTime = (Get-Date).AddHours(-2) }
+    $script:mockCandidates = @($degradedOwnedCandidate)
+    $degradedStatus = Status-VPN | ConvertFrom-Json
+    Add-Result 'degraded JSON status is not connected and exposes exact tunnel state' (
+        -not $degradedStatus.connected -and
+        $degradedStatus.processRunning -and
+        $degradedStatus.tunnelState -eq 'degraded'
+    ) ("state=$($degradedStatus.tunnelState), connected=$($degradedStatus.connected)")
+    Add-Result 'degraded status does not generate external IP lookup' ($script:externalIpLookups -eq 0) ("lookups=$script:externalIpLookups")
+
+    $script:mockRoutesReady = $true
+    $readyStatus = Status-VPN | ConvertFrom-Json
+    Add-Result 'ready JSON status is connected with exact tunnel state' (
+        $readyStatus.connected -and
+        $readyStatus.processRunning -and
+        $readyStatus.tunnelState -eq 'ready' -and
+        $readyStatus.ip -eq '203.0.113.10'
+    ) ("state=$($readyStatus.tunnelState), connected=$($readyStatus.connected)")
+    $script:JSON = $false
 
     $failed = @($results | Where-Object { -not $_.Pass })
     foreach ($result in $results) {

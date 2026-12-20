@@ -21,9 +21,17 @@ param(
 
 if ($Action -eq 'status') {
     $connected = $env:FAKE_VPN_CONNECTED -eq '1'
+    $processRunning = if ($env:FAKE_VPN_PROCESS) { $env:FAKE_VPN_PROCESS -eq '1' } else { $connected }
+    $tunnelState = if ($env:FAKE_TUNNEL_STATE) { $env:FAKE_TUNNEL_STATE } elseif (-not $processRunning) { 'down' } elseif ($connected) { 'ready' } else { 'degraded' }
     $sourceFile = Join-Path $env:USERPROFILE '.nordvpn\fake-source.txt'
     $source = if (Test-Path -LiteralPath $sourceFile) { (Get-Content -LiteralPath $sourceFile -Raw).Trim() } else { 'unknown' }
-    @{ connected = $connected; ip = $null; source = if ($connected) { $source } else { $null } } | ConvertTo-Json -Compress
+    @{
+        connected = $connected
+        processRunning = $processRunning
+        tunnelState = $tunnelState
+        ip = $null
+        source = if ($processRunning) { $source } else { $null }
+    } | ConvertTo-Json -Compress
     return
 }
 
@@ -76,12 +84,24 @@ function Reset-FakeState {
         [string]$Ssid = '',
         [bool]$Ethernet = $false,
         [bool]$Vpn = $false,
-        [string]$Source = ''
+        [string]$Source = '',
+        [Nullable[bool]]$ProcessRunning = $null,
+        [string]$TunnelState = ''
     )
 
     $env:FAKE_SSID = $Ssid
     $env:FAKE_ETHERNET = if ($Ethernet) { '1' } else { '0' }
     $env:FAKE_VPN_CONNECTED = if ($Vpn) { '1' } else { '0' }
+    if ($null -eq $ProcessRunning) {
+        Remove-Item -Path Env:\FAKE_VPN_PROCESS -Force -ErrorAction SilentlyContinue
+    } else {
+        $env:FAKE_VPN_PROCESS = if ($ProcessRunning) { '1' } else { '0' }
+    }
+    if ($TunnelState) {
+        $env:FAKE_TUNNEL_STATE = $TunnelState
+    } else {
+        Remove-Item -Path Env:\FAKE_TUNNEL_STATE -Force -ErrorAction SilentlyContinue
+    }
     $env:FAKE_INVOCATION_LOG = $invocationLog
     $sourceFile = Join-Path $nordDir 'fake-source.txt'
     if ($Source) {
@@ -193,6 +213,26 @@ try {
     Reset-FakeState -Ssid '' -Ethernet $false -Vpn $true
     $calls = Invoke-TargetMode 'watchdog'
     Add-Result 'watchdog preserves unknown-source VPN conservatively' ($calls.Count -eq 0) ($calls -join ',')
+
+    Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false -ProcessRunning $true -TunnelState 'starting'
+    $calls = Invoke-TargetMode 'connect-ethernet'
+    Add-Result 'young starting tunnel is not restarted on target ethernet' ($calls.Count -eq 0) ($calls -join ',')
+
+    Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false -ProcessRunning $true -TunnelState 'degraded' -Source 'automation'
+    $calls = Invoke-TargetMode 'connect-ethernet'
+    Add-Result 'degraded automation tunnel is restarted on target ethernet' ($calls.Count -eq 1 -and $calls[0] -eq 'connect tcp=True') ($calls -join ',')
+
+    Reset-FakeState -Ssid '' -Ethernet $false -Vpn $false -ProcessRunning $true -TunnelState 'degraded' -Source 'automation'
+    $calls = Invoke-TargetMode 'disconnect-ethernet'
+    Add-Result 'degraded automation tunnel is still disconnected off-target' ($calls.Count -eq 1 -and $calls[0] -eq 'disconnect') ($calls -join ',')
+
+    Reset-FakeState -Ssid '' -Ethernet $false -Vpn $false -ProcessRunning $true -TunnelState 'degraded' -Source 'manual'
+    $calls = Invoke-TargetMode 'watchdog'
+    Add-Result 'degraded manual tunnel is preserved off-target' ($calls.Count -eq 0) ($calls -join ',')
+
+    Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false -ProcessRunning $true -TunnelState 'degraded' -Source 'manual'
+    $calls = Invoke-TargetMode 'connect-ethernet'
+    Add-Result 'degraded manual tunnel is not replaced on target ethernet' ($calls.Count -eq 0) ($calls -join ',')
 
 
     Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false

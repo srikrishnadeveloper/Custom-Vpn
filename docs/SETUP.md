@@ -135,7 +135,7 @@ Attempt repairs with:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.nordvpn\scripts\Fix-Permissions.ps1" -Fix
 ```
 
-Static validation is not Windows runtime proof. The final proof is the physical plug/unplug and SSID connect/disconnect test on the target Windows machine.
+Static validation now covers 24 target-state cases and 18 ownership/tunnel-state cases, but it is not Windows runtime proof. The final proof is the physical plug/unplug and SSID connect/disconnect test on the target Windows machine.
 
 ## 8 — Troubleshooting
 

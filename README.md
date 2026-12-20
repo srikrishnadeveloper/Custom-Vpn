@@ -57,7 +57,8 @@ OpenVPN supports multiple concurrent processes. `nord.ps1` therefore:
 - launches OpenVPN with `--writepid`;
 - records PID, process start time, and source (`manual` or `automation`) in `openvpn-process.json`;
 - inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary;
-- uses that managed-process boundary for status, health, event decisions, watchdog decisions, and disconnect.
+- uses that managed-process boundary for ownership, health, event decisions, watchdog decisions, and disconnect;
+- treats complementary `/1` VPN routes as connection evidence rather than treating process existence alone as proof of protection.
 
 It never kills every `openvpn.exe` process by image name.
 
@@ -115,7 +116,7 @@ nord monitor enable
 nord monitor disable
 ```
 
-`nord health` runs process, internet, DNS, IPv6, route, lock-file, and site-reachability checks and exits nonzero when checks fail. Run connect/disconnect/reconnect from an elevated terminal because this implementation controls OpenVPN directly; `status`, `list`, health diagnostics, and monitor inspection are read-only.
+`nord status` now distinguishes `down`, `starting`, `ready`, and `degraded`: `Connected` means the managed process exists and complementary `/1` VPN route evidence is present, while a young routeless process is `Connecting` and an older routeless process is `Degraded`. Status does not perform an external IP lookup in that degraded state. `nord health` runs process, internet, DNS, IPv6, route, lock-file, and site-reachability checks and exits nonzero when checks fail. Run connect/disconnect/reconnect from an elevated terminal because this implementation controls OpenVPN directly; `status`, `list`, health diagnostics, and monitor inspection are read-only.
 
 ## GUI utility
 
@@ -139,7 +140,7 @@ Linux/macOS/Windows validation that does **not** require a real VPN connection:
 python3 scripts/validate_static.py
 ```
 
-This parses the PowerShell sources, validates scheduler XML shape/event lanes/actions, checks documentation drift, verifies all 40 configs, runs a mocked 20-case target-state truth table, and runs a managed-process ownership harness. It is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof; final validation must happen on the target Windows machine.
+This parses the PowerShell sources, validates scheduler XML shape/event lanes/actions, checks documentation drift, verifies all 40 configs, runs a mocked 25-case target-state truth table, and runs an 18-case managed-process ownership/tunnel-state harness. It is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof; final validation must happen on the target Windows machine.
 
 ## Security boundaries and limitations
 
@@ -147,6 +148,7 @@ This parses the PowerShell sources, validates scheduler XML shape/event lanes/ac
 - Any physical Ethernet connection is treated as trusted campus Ethernet in this product's explicit scope; Ethernet has no SSID equivalent. WiFi is trusted only by exact SSID equality.
 - Wired/WLAN fast-lane events depend on their Windows services/logs. NetworkProfile is the broad fallback, and the watchdog is the final recovery lane.
 - `krunker.io` and `chatgpt.com` can return HTTP 403 on shared VPN/datacenter IP ranges. That is a site-level block, not proof that the tunnel is broken.
+- This is not a firewall kill switch: it corrects process-versus-tunnel automation truth and reduces DNS/IPv6 leakage, but traffic can still use the physical path before a tunnel is established or after catastrophic tunnel loss until automation evaluates it.
 - Windows runtime verification is still required after installation: plug/unplug Ethernet, join/leave the target SSID, inspect logs, and verify unrelated OpenVPN processes remain untouched.
 
 ## File structure
@@ -164,7 +166,7 @@ Custom-Vpn/
 │   ├── Download-Configs.ps1         # canonical config refresh
 │   ├── Disable-IPv6.ps1             # adapter binding helper
 │   ├── validate_static.py           # executable repository validation
-│   ├── test_target_network.ps1      # 20-case mocked target-state harness
+│   ├── test_target_network.ps1      # 25-case mocked target-state harness
 │   ├── test_nord_ownership.ps1      # managed-process ownership harness
 │   ├── on-network-connect.cmd       # thin trigger wrappers
 │   ├── on-network-disconnect.cmd

@@ -12,6 +12,8 @@
 | `Already running (PID ...)` | another `nord.ps1` invocation holds the application lock | wait for it to finish; stale non-PowerShell lock files are cleaned automatically |
 | connection times out | blocked server/protocol or unavailable network | try `nord reconnect`, another country, or TCP |
 | VPN connects but websites fail | route/DNS/adapter issue | run `nord health` and inspect the failing check |
+| `Degraded (managed process is running without VPN route evidence)` | OpenVPN stayed alive but did not finish/retain route setup | run `nord health`; use `nord reconnect`; automation may restart it when a target network is active |
+| `Connecting (managed process started; VPN routes are not ready yet)` persists beyond about a minute | initialization is stuck or server/network is unreachable | inspect the country OpenVPN log, then reconnect or try TCP/another country |
 
 ## Auto-connect issues
 
@@ -46,7 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\Fix-Permission
 
 Registration is truthful: `Register-Tasks.ps1` prints per-task failure details and exits nonzero if any task cannot be created. Do not treat a green final summary as proof unless the exit code is zero.
 
-The Wired-AutoConfig and WLAN-AutoConfig lanes depend on their Windows services/logs being available. NetworkProfile `10000`/`10001` is the broad fallback lane, and the five-minute watchdog is the final recovery lane. Media-specific events are wake-up signals only; `target-network.ps1` still verifies live state before acting. The watchdog reconnects missing target-network VPN, disconnects automation-started VPN after target loss, and deliberately preserves manually started or unknown-source connections.
+The Wired-AutoConfig and WLAN-AutoConfig lanes depend on their Windows services/logs being available. NetworkProfile `10000`/`10001` is the broad fallback lane, and the five-minute watchdog is the final recovery lane. Media-specific events are wake-up signals only; `target-network.ps1` still verifies live state before acting. The watchdog reconnects missing or degraded target-network VPN, avoids restarting young starting tunnels, disconnects automation-started VPN after target loss even when degraded, and deliberately preserves manually started or unknown-source connections.
 
 ## Health-check failures
 

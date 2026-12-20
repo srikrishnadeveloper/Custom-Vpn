@@ -20,11 +20,11 @@ Recovery lane:       boot + logon + SessionUnlock + 5-minute watchdog
              ├─ read Ethernet adapter up/down state
              ├─ read managed OpenVPN state through nord.ps1 status -JSON
              │
-             ├─ connect-ethernet: Ethernet up + VPN down ─► nord.ps1 us -tcp
-             ├─ connect-wifi: exact target SSID + VPN down ─► nord.ps1 us -tcp
+             ├─ connect-ethernet: Ethernet up + automation-actionable VPN absent/degraded ─► nord.ps1 us -tcp
+             ├─ connect-wifi: exact target SSID + automation-actionable VPN absent/degraded ─► nord.ps1 us -tcp
              ├─ disconnect-*: no exact target WiFi or Ethernet fallback + automation-source VPN
              │                 ─► nord.ps1 disconnect (manual/unknown-source VPN is preserved)
-             └─ watchdog: recover missing target-network VPN; disconnect only automation-started
+             └─ watchdog: recover missing/degraded automation-owned target-network VPN; disconnect only automation-started
                            VPN off-target while preserving manual connections
              │
              ▼
@@ -52,7 +52,7 @@ Recovery lane:       boot + logon + SessionUnlock + 5-minute watchdog
 
 ### Managed OpenVPN ownership
 
-OpenVPN supports multiple concurrent processes. This automation therefore does not treat every `openvpn.exe` image as its own tunnel. `nord.ps1` launches OpenVPN with `--writepid`, records the child PID, process start time, and connection source (`manual` or `automation`) in `openvpn-process.json`, and inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary. Status, health, watchdog decisions, and disconnect use that managed-process boundary. Unrelated OpenVPN processes are left running and do not suppress required auto-connect behavior. The watchdog uses the recorded source to avoid tearing down intentional manual off-target use.
+OpenVPN supports multiple concurrent processes. This automation therefore does not treat every `openvpn.exe` image as its own tunnel. `nord.ps1` launches OpenVPN with `--writepid`, records the child PID, process start time, and connection source (`manual` or `automation`) in `openvpn-process.json`, and inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary. Ownership, health, watchdog decisions, and disconnect use that managed-process boundary. Process existence alone is not treated as protection: status evaluates route evidence and reports `down`, `starting`, `ready`, or `degraded`. `connected` is true only in `ready`; a young routeless process is allowed a startup grace window, while an older routeless process is degraded and automation may restart it on a target network only when ownership is absent or explicitly automation-started; manual/unknown-source tunnels remain preserved. Unrelated OpenVPN processes are left running and do not suppress required auto-connect behavior. The watchdog uses the recorded source to avoid tearing down intentional manual off-target use.
 
 ### Lock Mechanism
 
@@ -114,6 +114,10 @@ Disconnect-VPN
   ├── stop only those managed processes
   └── clear openvpn-process.json only when no managed process remains
 ```
+
+### Tunnel-state truth
+
+`status -JSON` exposes `connected`, `processRunning`, `tunnelState`, `ip`, and `source`. `connected` means `tunnelState=ready`; `processRunning` means the owned process exists. The external IP lookup is deliberately skipped when the process is already known to be routeless/degraded so the diagnostic does not add direct-network exposure.
 
 ### Health Checks (8 total)
 
@@ -200,7 +204,7 @@ NordVPN servers are expected to push a `redirect-gateway def1` style route confi
 | Purpose | Central conservative network-state evaluator used by every trigger wrapper |
 | Inputs | `connect-ethernet`, `disconnect-ethernet`, `connect-wifi`, `disconnect-wifi`, or `watchdog` mode |
 | Network truth | exact active SSID from `netsh wlan show interfaces`, Ethernet adapter up/down state, and configured target SSID from `target-ssid.txt` |
-| VPN truth | `nord.ps1 status -JSON`, filtered to this automation's managed OpenVPN process boundary |
+| VPN truth | `nord.ps1 status -JSON`, filtered to this automation's managed OpenVPN process boundary and separated into `processRunning` plus route-evidenced `tunnelState` |
 | Connect behavior | connect only when the target Ethernet/WiFi state is active and the managed VPN is down |
 | Disconnect behavior | disconnect only automation-started VPN when no target WiFi and no Ethernet fallback remain; preserve VPN when either fallback is active and preserve manual/unknown-source tunnels off-target |
 | Watchdog behavior | recover missing target-network VPN; disconnect automation-started VPN off-target; preserve manual or unknown-source connections |

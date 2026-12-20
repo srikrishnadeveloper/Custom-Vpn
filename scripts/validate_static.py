@@ -230,9 +230,16 @@ def main():
     check("nord uses command-line ownership boundary", "Test-CommandLineOwnership" in nord and "IndexOf($marker" in nord and "-lt 0" in nord)
     check("nord disconnects managed processes only", "Get-ManagedOpenVpnProcesses" in nord and 'Get-Process -Name "openvpn"' not in nord)
     check("nord status uses managed process state", re.search(r"function Status-VPN[\s\S]*?Get-ManagedOpenVpnProcesses", nord) is not None)
+    check("nord status separates process presence from tunnel readiness", "processRunning" in nord and "tunnelState" in nord and "Get-ManagedTunnelState" in nord)
+    check("nord status treats connected as route-ready rather than process-only", "connected = ($tunnelState -eq 'ready')" in nord and "Degraded (managed process is running without VPN route evidence)" in nord)
+    check("nord degraded status avoids generating external IP exposure", "diagnostic itself must not add" in nord and "$ip = if ($connected) { Get-IP } else { $null }" in nord)
+    check("nord startup grace avoids restart churn while routes are being pushed", "youngestAgeSeconds -lt 75" in nord and "return 'starting'" in nord)
+    check("target-network connect decisions distinguish starting and degraded tunnels", "Test-ManagedVpnNeedsConnect" in target and "$vpnNeedsConnect" in target and "starting" in target and "degraded" in target)
+    check("target-network does not replace degraded manual or unknown tunnels", "$vpnAutomationActionable" in target and "$vpnSource -eq 'automation'" in target)
+    check("target-network disconnect decisions use process presence for degraded tunnels", "$vpnProcessRunning" in target and "managed VPN process is not running" in target)
     check("nord health checks managed process state", "Managed OpenVPN process" in nord)
     check("nord health treats intentional disconnected state honestly", "tunnel-dependent checks are skipped" in nord and "DNS resolver check requires a running managed tunnel" in nord)
-    check("nord health identifies OpenVPN adapters by description and verifies routes/DNS", "InterfaceDescription -match 'TAP|OpenVPN|WireGuard'" in nord and "$tapAdapter.ifIndex" in nord)
+    check("nord health identifies OpenVPN adapters by description and verifies routes/DNS", "InterfaceDescription -match 'TAP|OpenVPN|WireGuard'" in nord and "Test-ManagedTunnelRoutes" in nord and "Get-VpnTunnelAdapters" in nord)
     check("nord disconnect reports remaining managed process failure", "Failed to stop $($remaining.Count) managed OpenVPN process(es)" in nord and "Cannot replace the existing managed tunnel" in nord)
     check("nord health exits nonzero on failed checks", "LastHealthFailCount" in nord and "exit 1" in nord)
     check("nord health validates curl reachability exit status", "if ($LASTEXITCODE -eq 0)" in nord and "103.86.99.100" in nord)
@@ -256,6 +263,7 @@ def main():
     check("GUI connection actions are genuinely nonblocking", "Start-NordOperationAsync" in gui and "Wait-Job" not in gui and "operationTimer" in gui)
     check("GUI backend mutation runs in an isolated PowerShell process", "powershell.exe @backendArgs" in gui and "Backend exited with code" in gui)
     check("GUI status refresh is genuinely nonblocking", "statusJob" in gui and "statusTimer" in gui and "Apply-StatusResult" in gui)
+    check("GUI surfaces starting and degraded tunnel states truthfully", "Connecting" in gui and "Degraded" in gui and "tunnelState" in gui)
     check("GUI status refresh has a bounded timeout", "statusStarted" in gui and "TotalSeconds -ge 10" in gui)
     check("GUI health check is genuinely nonblocking", "Start-HealthCheckAsync" in gui and "Wait-Job -Timeout 60" not in gui and "System.Windows.Forms.Timer" in gui)
     check("GUI health job cleanup is scoped", "Remove-Job $script:healthJob" in gui and "Remove-Job -Name *" not in gui)
@@ -375,15 +383,15 @@ Write-Output "PowerShell parser validation passed"
 
         target_run = pwsh_file_execution("scripts/test_target_network.ps1")
         check(
-            "executable target-state truth table passes 20/20",
-            target_run.returncode == 0 and "20 passed, 0 failed" in target_run.stdout,
+            "executable target-state truth table passes 25/25",
+            target_run.returncode == 0 and "25 passed, 0 failed" in target_run.stdout,
             (target_run.stdout + target_run.stderr).strip(),
         )
 
         ownership_run = pwsh_file_execution("scripts/test_nord_ownership.ps1")
         check(
-            "executable managed-ownership validation passes 12/12",
-            ownership_run.returncode == 0 and "12 passed, 0 failed" in ownership_run.stdout,
+            "executable managed-ownership validation passes 18/18",
+            ownership_run.returncode == 0 and "18 passed, 0 failed" in ownership_run.stdout,
             (ownership_run.stdout + ownership_run.stderr).strip(),
         )
 

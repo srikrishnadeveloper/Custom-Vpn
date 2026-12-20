@@ -7,7 +7,7 @@
 | `nord <country>` | Connect to a country server (auto UDP) | `nord us` |
 | `nord <country> -tcp` | Connect using TCP protocol | `nord us -tcp` |
 | `nord disconnect` | Disconnect only the managed OpenVPN process owned by this automation | `nord disconnect` |
-| `nord status` | Show connection status + IP | `nord status` |
+| `nord status` | Show truthful down/starting/ready/degraded tunnel state plus IP only when route-ready | `nord status` |
 | `nord list` | List available countries | `nord list` |
 | `nord health` | Full 8-point health check | `nord health` |
 | `nord reconnect` | Disconnect + reconnect to last server | `nord reconnect` |
@@ -25,7 +25,7 @@
 | NordVPN-WiFi-Disconnect | WLAN-AutoConfig `8003` + NetworkProfile `10001` fallback | on-wifi-disconnect.cmd |
 | NordVPN-Watchdog | Every 5 minutes | watchdog.cmd |
 
-The `.cmd` wrappers do not independently decide network state. They invoke `target-network.ps1`, which checks the exact active SSID, physical Ethernet state, managed OpenVPN state, and connection source before connecting or disconnecting. Automatic disconnect applies only to explicit automation-started tunnels; manual/unknown-source tunnels are preserved off-target.
+The `.cmd` wrappers do not independently decide network state. They invoke `target-network.ps1`, which checks the exact active SSID, physical Ethernet state, managed OpenVPN process presence, route-derived tunnel state, and connection source before connecting or disconnecting. Young starting tunnels are not restarted; older degraded routeless tunnels can be restarted on target networks only when they are automation-owned; manual/unknown-source tunnels are not replaced. Automatic disconnect uses process presence so a degraded automation-owned tunnel is still cleaned up off-target. Automatic disconnect applies only to explicit automation-started tunnels; manual/unknown-source tunnels are preserved off-target.
 
 ## Task Management Commands
 

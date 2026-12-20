@@ -69,18 +69,44 @@ function Test-EthernetUp {
 }
 
 function Get-ManagedVpnStatus {
-    $offline = [pscustomobject]@{ connected = $false; source = $null }
+    $offline = [pscustomobject]@{ connected = $false; processRunning = $false; tunnelState = 'down'; source = $null }
     if (-not (Test-Path -LiteralPath $nordScript)) { return $offline }
 
     try {
         $line = & $powerShellExe -NoProfile -ExecutionPolicy Bypass -File $nordScript status -JSON 2>$null | Select-Object -First 1
         if (-not $line) { return $offline }
         $status = $line | ConvertFrom-Json -ErrorAction Stop
-        if (-not $status.connected) { return $offline }
+
+        # Older local installs did not expose tunnel detail. Treat their
+        # process-level connected flag conservatively as both process and tunnel
+        # truth; the paired current backend exposes the richer exact fields.
+        if (-not $status.PSObject.Properties['processRunning']) {
+            $status | Add-Member -NotePropertyName processRunning -NotePropertyValue ([bool]$status.connected)
+        }
+        if (-not $status.PSObject.Properties['tunnelState']) {
+            $state = if ($status.connected) { 'ready' } elseif ($status.processRunning) { 'unknown' } else { 'down' }
+            $status | Add-Member -NotePropertyName tunnelState -NotePropertyValue $state
+        }
         return $status
     } catch {
         return $offline
     }
+}
+
+function Test-ManagedVpnNeedsConnect {
+    param(
+        [bool]$ProcessRunning,
+        [bool]$TunnelReady,
+        [string]$TunnelState
+    )
+
+    if (-not $ProcessRunning) { return $true }
+    if ($TunnelReady) { return $false }
+
+    # A young OpenVPN process may simply be waiting for pushed routes. Restarting
+    # it during that normal startup window creates churn without improving privacy.
+    if ($TunnelState -eq 'starting') { return $false }
+    return $true
 }
 
 function Invoke-NordConnect {
@@ -120,22 +146,26 @@ $ethernetUp = Test-EthernetUp
 $targetWifiUp = ($null -ne $activeSsid -and $activeSsid -eq $target)
 $vpnStatus = Get-ManagedVpnStatus
 $vpnRunning = [bool]$vpnStatus.connected
+$vpnProcessRunning = [bool]$vpnStatus.processRunning
+$vpnTunnelState = if ($vpnStatus.tunnelState) { [string]$vpnStatus.tunnelState } else { 'unknown' }
+$vpnNeedsConnect = Test-ManagedVpnNeedsConnect -ProcessRunning $vpnProcessRunning -TunnelReady $vpnRunning -TunnelState $vpnTunnelState
 $vpnSource = if ($vpnStatus.source) { [string]$vpnStatus.source } else { 'unknown' }
+$vpnAutomationActionable = (-not $vpnProcessRunning) -or ($vpnSource -eq 'automation')
 
-Write-Output "state mode=$Mode ethernet=$ethernetUp wifi_ssid=[$activeSsid] target_ssid=[$target] vpn=$vpnRunning vpn_source=$vpnSource"
+Write-Output "state mode=$Mode ethernet=$ethernetUp wifi_ssid=[$activeSsid] target_ssid=[$target] vpn=$vpnRunning vpn_process=$vpnProcessRunning tunnel_state=$vpnTunnelState vpn_source=$vpnSource"
 
 switch ($Mode) {
     'connect-ethernet' {
-        if ($ethernetUp -and -not $vpnRunning) {
-            Write-Output 'action connect: Ethernet target network is up and managed VPN is not running'
+        if ($ethernetUp -and $vpnNeedsConnect -and $vpnAutomationActionable) {
+            Write-Output 'action connect: Ethernet target network is up and managed VPN is absent or degraded'
             Invoke-NordConnect
         } else {
             Write-Output 'action none: Ethernet connect condition not satisfied'
         }
     }
     'disconnect-ethernet' {
-        if (-not $vpnRunning) {
-            Write-Output 'action none: managed VPN is not running'
+        if (-not $vpnProcessRunning) {
+            Write-Output 'action none: managed VPN process is not running'
         } elseif ($ethernetUp) {
             Write-Output 'action none: Ethernet fallback is still active'
         } elseif ($targetWifiUp) {
@@ -150,16 +180,16 @@ switch ($Mode) {
         }
     }
     'connect-wifi' {
-        if ($targetWifiUp -and -not $vpnRunning) {
-            Write-Output 'action connect: exact target SSID is active and managed VPN is not running'
+        if ($targetWifiUp -and $vpnNeedsConnect -and $vpnAutomationActionable) {
+            Write-Output 'action connect: exact target SSID is active and managed VPN is absent or degraded'
             Invoke-NordConnect
         } else {
             Write-Output 'action none: target WiFi connect condition not satisfied'
         }
     }
     'disconnect-wifi' {
-        if (-not $vpnRunning) {
-            Write-Output 'action none: managed VPN is not running'
+        if (-not $vpnProcessRunning) {
+            Write-Output 'action none: managed VPN process is not running'
         } elseif ($targetWifiUp) {
             Write-Output 'action none: exact target SSID is still active'
         } elseif ($ethernetUp) {
@@ -174,13 +204,13 @@ switch ($Mode) {
         }
     }
     'watchdog' {
-        if (($ethernetUp -or $targetWifiUp) -and -not $vpnRunning) {
-            Write-Output 'action connect: watchdog found target network active and managed VPN down'
+        if (($ethernetUp -or $targetWifiUp) -and $vpnNeedsConnect -and $vpnAutomationActionable) {
+            Write-Output 'action connect: watchdog found target network active and managed VPN absent or degraded'
             Invoke-NordConnect
-        } elseif (-not $ethernetUp -and -not $targetWifiUp -and $vpnRunning -and $vpnSource -eq 'automation') {
+        } elseif (-not $ethernetUp -and -not $targetWifiUp -and $vpnProcessRunning -and $vpnSource -eq 'automation') {
             Write-Output 'action disconnect: watchdog found no target network and VPN was automation-started'
             Invoke-NordDisconnect
-        } elseif (-not $ethernetUp -and -not $targetWifiUp -and $vpnRunning -and $vpnSource -eq 'manual') {
+        } elseif (-not $ethernetUp -and -not $targetWifiUp -and $vpnProcessRunning -and $vpnSource -eq 'manual') {
             Write-Output 'action none: watchdog preserves manually started VPN outside the target network'
         } else {
             Write-Output 'action none: watchdog state is already correct or ownership source is unknown'

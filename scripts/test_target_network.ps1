@@ -234,6 +234,10 @@ try {
     $calls = Invoke-TargetMode 'connect-ethernet'
     Add-Result 'degraded manual tunnel is not replaced on target ethernet' ($calls.Count -eq 0) ($calls -join ',')
 
+    Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false -ProcessRunning $true -TunnelState 'ambiguous' -Source 'automation'
+    $calls = Invoke-TargetMode 'connect-ethernet'
+    Add-Result 'ambiguous multi-OpenVPN tunnel is preserved rather than restart-looped' ($calls.Count -eq 0) ($calls -join ',')
+
 
     Reset-FakeState -Ssid '' -Ethernet $true -Vpn $false
     $env:FAKE_FAIL_CONNECT = '1'

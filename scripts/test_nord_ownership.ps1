@@ -28,8 +28,11 @@ $wanted = @(
     'Save-ManagedProcessState',
     'Test-SavedManagedProcess',
     'Test-CommandLineOwnership',
+    'Get-OpenVpnProcessCandidates',
     'Get-ManagedOpenVpnProcesses',
     'Get-VpnTunnelAdapters',
+    'Test-OpenVpnRouteEvidenceAmbiguous',
+    'Test-ComplementaryVpnRoutesPresent',
     'Test-ManagedTunnelRoutes',
     'Get-ManagedProcessStartTime',
     'Get-ManagedTunnelState',
@@ -92,6 +95,7 @@ function global:Get-CimInstance {
 
 $managedProc = $null
 $unrelatedProc = $null
+$otherProc = $null
 
 try {
     $fullCommandLine = "openvpn --config `"$configDir\us-tcp.ovpn`" --auth-user-pass `"$authFile`" --writepid `"$pidFile`""
@@ -160,12 +164,32 @@ try {
         }
     }
 
+    function global:Get-NetAdapter {
+        @(
+            [pscustomobject]@{ Status = 'Up'; InterfaceDescription = 'WireGuard Tunnel'; Name = 'NordLynx'; ifIndex = 9 },
+            [pscustomobject]@{ Status = 'Up'; InterfaceDescription = 'TAP-Windows Adapter'; Name = 'TAP-Nord'; ifIndex = 7 }
+        )
+    }
+    $vpnAdapters = @(Get-VpnTunnelAdapters)
+    Add-Result 'WireGuard adapters are not evidence for an OpenVPN tunnel' (
+        $vpnAdapters.Count -eq 1 -and $vpnAdapters[0].InterfaceDescription -eq 'TAP-Windows Adapter'
+    ) ("count=$($vpnAdapters.Count)")
+
     $youngCandidate = [pscustomobject]@{ ProcessId = 999101; CommandLine = ''; StartTime = (Get-Date).AddSeconds(-5) }
     $oldCandidate = [pscustomobject]@{ ProcessId = 999102; CommandLine = ''; StartTime = (Get-Date).AddHours(-2) }
     Add-Result 'routeless young managed process is starting rather than degraded' ((Get-ManagedTunnelState -ManagedProcesses @($youngCandidate)) -eq 'starting')
     Add-Result 'routeless old managed process is degraded' ((Get-ManagedTunnelState -ManagedProcesses @($oldCandidate)) -eq 'degraded')
+
     $script:mockRoutesReady = $true
-    Add-Result 'complementary VPN routes make managed process ready' ((Get-ManagedTunnelState -ManagedProcesses @($oldCandidate)) -eq 'ready')
+    $routeOwnedCandidate = [pscustomobject]@{ ProcessId = $unrelatedProc.Id; CommandLine = $fullCommandLine; StartTime = (Get-Date).AddHours(-2) }
+    $script:mockCandidates = @($routeOwnedCandidate)
+    Add-Result 'unambiguous complementary VPN routes make managed process ready' ((Get-ManagedTunnelState -ManagedProcesses @($routeOwnedCandidate)) -eq 'ready')
+
+    $otherProc = New-FakeOpenVpn -Seconds 30
+    Start-Sleep -Milliseconds 150
+    $ambiguousOwnedCandidate = [pscustomobject]@{ ProcessId = $otherProc.Id; CommandLine = 'openvpn --config "C:\other\client.ovpn"'; StartTime = (Get-Date) }
+    $script:mockCandidates = @($routeOwnedCandidate, $ambiguousOwnedCandidate)
+    Add-Result 'routes from an ambiguous multi-OpenVPN state are explicitly unverifiable' ((Get-ManagedTunnelState -ManagedProcesses @($routeOwnedCandidate)) -eq 'ambiguous')
 
     $script:externalIpLookups = 0
     function global:Get-IP {
@@ -202,7 +226,7 @@ try {
     Write-Output ("Ownership validation: {0} passed, {1} failed" -f ($results.Count - $failed.Count), $failed.Count)
     if ($failed.Count -gt 0) { exit 1 }
 } finally {
-    foreach ($proc in @($managedProc, $unrelatedProc)) {
+    foreach ($proc in @($managedProc, $unrelatedProc, $otherProc)) {
         try {
             if ($proc -and -not $proc.HasExited) { $proc.Kill() }
         } catch {}

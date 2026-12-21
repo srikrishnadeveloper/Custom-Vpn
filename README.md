@@ -58,7 +58,7 @@ OpenVPN supports multiple concurrent processes. `nord.ps1` therefore:
 - records PID, process start time, and source (`manual` or `automation`) in `openvpn-process.json`;
 - inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary;
 - uses that managed-process boundary for ownership, health, event decisions, watchdog decisions, and disconnect;
-- treats complementary `/1` VPN routes as connection evidence rather than treating process existence alone as proof of protection.
+- treats complementary `/1` OpenVPN-adapter routes as connection evidence only when no unrelated OpenVPN process makes route ownership ambiguous; process existence, WireGuard interfaces, or another OpenVPN process are never proof that this tunnel protects traffic.
 
 It never kills every `openvpn.exe` process by image name.
 
@@ -116,7 +116,7 @@ nord monitor enable
 nord monitor disable
 ```
 
-`nord status` now distinguishes `down`, `starting`, `ready`, and `degraded`: `Connected` means the managed process exists and complementary `/1` VPN route evidence is present, while a young routeless process is `Connecting` and an older routeless process is `Degraded`. Status does not perform an external IP lookup in that degraded state. `nord health` runs process, internet, DNS, IPv6, route, lock-file, and site-reachability checks and exits nonzero when checks fail. Run connect/disconnect/reconnect from an elevated terminal because this implementation controls OpenVPN directly; `status`, `list`, health diagnostics, and monitor inspection are read-only.
+`nord status` now distinguishes `down`, `starting`, `ready`, `ambiguous`, and `degraded`: `Connected` means the managed process exists and complementary `/1` VPN route evidence is present without multi-OpenVPN attribution ambiguity, while a young routeless process is `Connecting`, an ambiguous multi-OpenVPN state is `Unverifiable`, and an older routeless process is `Degraded`. Status does not perform an external IP lookup in ambiguous/degraded states. `nord health` runs process, internet, DNS, IPv6, route, lock-file, and site-reachability checks and exits nonzero when checks fail. Run connect/disconnect/reconnect from an elevated terminal because this implementation controls OpenVPN directly; `status`, `list`, health diagnostics, and monitor inspection are read-only.
 
 ## GUI utility
 

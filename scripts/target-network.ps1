@@ -106,6 +106,11 @@ function Test-ManagedVpnNeedsConnect {
     # A young OpenVPN process may simply be waiting for pushed routes. Restarting
     # it during that normal startup window creates churn without improving privacy.
     if ($TunnelState -eq 'starting') { return $false }
+
+    # When another OpenVPN process makes route ownership ambiguous, restarting
+    # the managed tunnel cannot remove that ambiguity. Preserve the existing
+    # tunnel and surface the unverifiable state instead of restarting forever.
+    if ($TunnelState -eq 'ambiguous') { return $false }
     return $true
 }
 

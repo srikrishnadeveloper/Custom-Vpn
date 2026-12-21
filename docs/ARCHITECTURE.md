@@ -52,7 +52,7 @@ Recovery lane:       boot + logon + SessionUnlock + 5-minute watchdog
 
 ### Managed OpenVPN ownership
 
-OpenVPN supports multiple concurrent processes. This automation therefore does not treat every `openvpn.exe` image as its own tunnel. `nord.ps1` launches OpenVPN with `--writepid`, records the child PID, process start time, and connection source (`manual` or `automation`) in `openvpn-process.json`, and inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary. Ownership, health, watchdog decisions, and disconnect use that managed-process boundary. Process existence alone is not treated as protection: status evaluates route evidence and reports `down`, `starting`, `ready`, or `degraded`. `connected` is true only in `ready`; a young routeless process is allowed a startup grace window, while an older routeless process is degraded and automation may restart it on a target network only when ownership is absent or explicitly automation-started; manual/unknown-source tunnels remain preserved. Unrelated OpenVPN processes are left running and do not suppress required auto-connect behavior. The watchdog uses the recorded source to avoid tearing down intentional manual off-target use.
+OpenVPN supports multiple concurrent processes. This automation therefore does not treat every `openvpn.exe` image as its own tunnel. `nord.ps1` launches OpenVPN with `--writepid`, records the child PID, process start time, and connection source (`manual` or `automation`) in `openvpn-process.json`, and inspects `Win32_Process.CommandLine` for this user's `.nordvpn` config/auth/writepid boundary. Ownership, health, watchdog decisions, and disconnect use that managed-process boundary. Process existence alone is not treated as protection: status evaluates route evidence and reports `down`, `starting`, `ready`, `ambiguous`, or `degraded`. Because adapter routes cannot be attributed to one of several concurrent OpenVPN processes, any unrelated OpenVPN process makes route evidence ambiguous; status reports `ambiguous`/unverifiable rather than claiming protection, and automation preserves rather than restart-loops because restarting cannot remove the ambiguity. WireGuard interfaces are not OpenVPN evidence. `connected` is true only in `ready`; a young routeless process is allowed a startup grace window, while an older routeless process is degraded and automation may restart it on a target network only when ownership is absent or explicitly automation-started; manual/unknown-source tunnels remain preserved. Unrelated OpenVPN processes are left running and do not suppress required auto-connect behavior. The watchdog uses the recorded source to avoid tearing down intentional manual off-target use.
 
 ### Lock Mechanism
 
@@ -117,7 +117,7 @@ Disconnect-VPN
 
 ### Tunnel-state truth
 
-`status -JSON` exposes `connected`, `processRunning`, `tunnelState`, `ip`, and `source`. `connected` means `tunnelState=ready`; `processRunning` means the owned process exists. The external IP lookup is deliberately skipped when the process is already known to be routeless/degraded so the diagnostic does not add direct-network exposure.
+`status -JSON` exposes `connected`, `processRunning`, `tunnelState`, `ip`, and `source`. `connected` means `tunnelState=ready`; `processRunning` means the owned process exists. The external IP lookup is deliberately skipped when the process is already known to be routeless/ambiguous/degraded so the diagnostic does not add direct-network exposure.
 
 ### Health Checks (8 total)
 

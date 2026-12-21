@@ -186,12 +186,16 @@ function Test-CommandLineOwnership {
     return $true
 }
 
-function Get-ManagedOpenVpnProcesses {
+function Get-OpenVpnProcessCandidates {
     try {
-        $candidates = @(Get-CimInstance Win32_Process -Filter "Name='openvpn.exe'" -ErrorAction Stop)
+        return @(Get-CimInstance Win32_Process -Filter "Name='openvpn.exe'" -ErrorAction Stop)
     } catch {
         return @()
     }
+}
+
+function Get-ManagedOpenVpnProcesses {
+    $candidates = @(Get-OpenVpnProcessCandidates)
 
     $managed = @()
     foreach ($candidate in $candidates) {
@@ -206,14 +210,27 @@ function Get-VpnTunnelAdapters {
     try {
         return @(Get-NetAdapter -ErrorAction Stop | Where-Object {
             $_.Status -eq "Up" -and
-            ($_.InterfaceDescription -match 'TAP|OpenVPN|WireGuard' -or $_.Name -match 'TAP|Nord')
+            ($_.InterfaceDescription -match 'TAP|OpenVPN' -or $_.Name -match 'TAP')
         })
     } catch {
         return @()
     }
 }
 
-function Test-ManagedTunnelRoutes {
+function Test-OpenVpnRouteEvidenceAmbiguous {
+    param($ManagedProcesses)
+
+    # Route evidence is ambiguous whenever another OpenVPN process exists: a
+    # /1 route cannot be attributed to a specific process through the adapter
+    # table alone. Privacy status must fail closed rather than treating an
+    # unrelated tunnel as proof that this managed process protects traffic.
+    $managedIds = @($ManagedProcesses | ForEach-Object { [int]$_.ProcessId })
+    $allOpenVpn = @(Get-OpenVpnProcessCandidates)
+    $unrelatedOpenVpn = @($allOpenVpn | Where-Object { $managedIds -notcontains [int]$_.ProcessId })
+    return ($unrelatedOpenVpn.Count -gt 0)
+}
+
+function Test-ComplementaryVpnRoutesPresent {
     $vpnAdapters = @(Get-VpnTunnelAdapters)
     if ($vpnAdapters.Count -eq 0) { return $false }
 
@@ -225,6 +242,13 @@ function Test-ManagedTunnelRoutes {
         }
     } catch {}
     return $false
+}
+
+function Test-ManagedTunnelRoutes {
+    param($ManagedProcesses)
+
+    if (Test-OpenVpnRouteEvidenceAmbiguous -ManagedProcesses $ManagedProcesses) { return $false }
+    return (Test-ComplementaryVpnRoutesPresent)
 }
 
 function Get-ManagedProcessStartTime {
@@ -256,7 +280,8 @@ function Get-ManagedTunnelState {
 
     $managed = @($ManagedProcesses)
     if ($managed.Count -eq 0) { return 'down' }
-    if (Test-ManagedTunnelRoutes) { return 'ready' }
+    if (Test-ManagedTunnelRoutes -ManagedProcesses $managed) { return 'ready' }
+    if ((Test-OpenVpnRouteEvidenceAmbiguous -ManagedProcesses $managed) -and (Test-ComplementaryVpnRoutesPresent)) { return 'ambiguous' }
 
     $youngestAgeSeconds = $null
     foreach ($managedProcess in $managed) {
@@ -327,6 +352,7 @@ function Status-VPN {
             if ($ip) { Write-Output "Connected ($ip)" } else { Write-Output "Connected" }
         }
         'starting' { Write-Output "Connecting (managed process started; VPN routes are not ready yet)" }
+        'ambiguous' { Write-Output "Unverifiable (another OpenVPN process makes VPN route ownership ambiguous)" }
         default { Write-Output "Degraded (managed process is running without VPN route evidence)" }
     }
 }
@@ -429,7 +455,7 @@ function Health-Check {
     if (-not $managedVpnRunning) {
         if ($JSON) { $checks += @{ name = "Routes"; status = "skip" } } else { Write-Output "[SKIP] route check requires a running managed tunnel" }
     } else {
-        $routesOk = Test-ManagedTunnelRoutes
+        $routesOk = Test-ManagedTunnelRoutes -ManagedProcesses $proc
         if ($routesOk) { if ($JSON) { $checks += @{ name = "Routes"; status = "pass" } } else { Write-Output "[PASS] VPN routes 0.0.0.0/1 and 128.0.0.0/1 present via the OpenVPN adapter" }; $passCount++ }
         else { if ($JSON) { $checks += @{ name = "Routes"; status = "fail" } } else { Write-Output "[FAIL] VPN routes not found in routing table" }; $failCount++ }
     }

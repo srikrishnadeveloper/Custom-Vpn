@@ -80,6 +80,10 @@ function Apply-StatusResult {
                 $statusLabel.Text = "Connecting"
                 $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(230,126,34)
                 $indicator.BackColor = [System.Drawing.Color]::FromArgb(230,126,34)
+            } elseif ($state.processRunning -and $tunnelState -eq 'ambiguous') {
+                $statusLabel.Text = "Unverifiable"
+                $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(230,126,34)
+                $indicator.BackColor = [System.Drawing.Color]::FromArgb(230,126,34)
             } elseif ($state.processRunning -and $tunnelState -eq 'degraded') {
                 $statusLabel.Text = "Degraded"
                 $statusLabel.ForeColor = [System.Drawing.Color]::FromArgb(198,40,40)

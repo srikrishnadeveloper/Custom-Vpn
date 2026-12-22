@@ -140,7 +140,7 @@ Linux/macOS/Windows validation that does **not** require a real VPN connection:
 python3 scripts/validate_static.py
 ```
 
-This parses the PowerShell sources, validates scheduler XML shape/event lanes/actions, checks documentation drift, verifies all 40 configs, runs a mocked 25-case target-state truth table, and runs an 18-case managed-process ownership/tunnel-state harness. It is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof; final validation must happen on the target Windows machine.
+This parses the PowerShell sources, validates scheduler XML shape/event lanes/actions, checks documentation drift, verifies all 40 configs, runs a mocked 26-case target-state truth table, and runs a 20-case managed-process ownership/tunnel-state harness. It is not Windows runtime, Task Scheduler, adapter, or real VPN connection proof; final validation must happen on the target Windows machine.
 
 ## Security boundaries and limitations
 
@@ -166,8 +166,8 @@ Custom-Vpn/
 │   ├── Download-Configs.ps1         # canonical config refresh
 │   ├── Disable-IPv6.ps1             # adapter binding helper
 │   ├── validate_static.py           # executable repository validation
-│   ├── test_target_network.ps1      # 25-case mocked target-state harness
-│   ├── test_nord_ownership.ps1      # managed-process ownership harness
+│   ├── test_target_network.ps1      # 26-case mocked target-state harness
+│   ├── test_nord_ownership.ps1      # 20-case managed-process ownership harness
 │   ├── on-network-connect.cmd       # thin trigger wrappers
 │   ├── on-network-disconnect.cmd
 │   ├── on-wifi-connect.cmd
